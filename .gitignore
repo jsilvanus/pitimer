@@ -1,0 +1,6 @@
+node_modules
+dist
+data/timers.json
+data/runs.json
+.env
+*.log

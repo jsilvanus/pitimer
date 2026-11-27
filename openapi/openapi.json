@@ -1,0 +1,208 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "pitimer",
+    "version": "0.1.0",
+    "description": "Deterministic scheduled action runner and pre-flight monitor for the Pi Broadcast Ecosystem."
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Health check",
+        "responses": {
+          "200": { "description": "OK" }
+        }
+      }
+    },
+    "/api/v1/timers/status": {
+      "get": {
+        "operationId": "getTimerStatus",
+        "summary": "Scheduler & mute status summary",
+        "responses": {
+          "200": { "description": "Status summary" }
+        }
+      }
+    },
+    "/api/v1/timers/mute": {
+      "post": {
+        "operationId": "setTimerMute",
+        "summary": "Mute or snooze all timers",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "duration": { "type": "string", "description": "8h, 24h, 7d, permanent, or custom duration" },
+                  "until": { "type": "string", "description": "ISO timestamp" },
+                  "reason": { "type": "string" },
+                  "abortRunning": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "New mute state" }
+        }
+      }
+    },
+    "/api/v1/timers/unmute": {
+      "post": {
+        "operationId": "clearTimerMute",
+        "summary": "Unmute all timers immediately",
+        "responses": {
+          "200": { "description": "New mute state" }
+        }
+      }
+    },
+    "/api/v1/timers/parse": {
+      "post": {
+        "operationId": "parseTimerScript",
+        "summary": "Convert between DSL script text and structured timer definition",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "scriptText": { "type": "string" },
+                  "timer": { "type": "object" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Parsed and serialized output" }
+        }
+      }
+    },
+    "/api/v1/timers": {
+      "get": {
+        "operationId": "listTimers",
+        "summary": "List all configured timers",
+        "responses": {
+          "200": { "description": "List of timers" }
+        }
+      },
+      "post": {
+        "operationId": "createTimer",
+        "summary": "Create or apply a timer (JSON or scriptText)",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": { "description": "Created timer" }
+        }
+      }
+    },
+    "/api/v1/timers/{id}": {
+      "parameters": [
+        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "get": {
+        "operationId": "getTimer",
+        "summary": "Get one timer definition and rendered scriptText",
+        "responses": {
+          "200": { "description": "Timer details" },
+          "404": { "description": "Not found" }
+        }
+      },
+      "put": {
+        "operationId": "updateTimer",
+        "summary": "Update a timer definition",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "type": "object" }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated timer" },
+          "404": { "description": "Not found" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteTimer",
+        "summary": "Delete a timer",
+        "responses": {
+          "204": { "description": "Deleted" },
+          "404": { "description": "Not found" }
+        }
+      }
+    },
+    "/api/v1/timers/{id}/run": {
+      "parameters": [
+        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "runTimerPhase",
+        "summary": "Manually trigger a timer phase now",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "phase": { "type": "string", "default": "onStart" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Completed run record" },
+          "502": { "description": "Run failed" }
+        }
+      }
+    },
+    "/api/v1/timers/runs/{runId}/cancel": {
+      "parameters": [
+        { "name": "runId", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "cancelTimerRun",
+        "summary": "Cancel an active timer run",
+        "responses": {
+          "200": { "description": "Cancelled" },
+          "404": { "description": "Not found" }
+        }
+      }
+    },
+    "/api/v1/timers/runs": {
+      "get": {
+        "operationId": "listTimerRuns",
+        "summary": "Get execution history and logs",
+        "parameters": [
+          { "name": "limit", "in": "query", "schema": { "type": "integer", "default": 50 } }
+        ],
+        "responses": {
+          "200": { "description": "List of runs" }
+        }
+      }
+    },
+    "/api/v1/timers/events": {
+      "get": {
+        "operationId": "streamTimerEvents",
+        "summary": "Server-Sent Events stream for live status and run progress",
+        "responses": {
+          "200": { "description": "SSE stream" }
+        }
+      }
+    }
+  }
+}

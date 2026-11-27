@@ -1,0 +1,44 @@
+{
+  "name": "pitimer",
+  "version": "0.1.0",
+  "packageManager": "pnpm@11.23.0",
+  "description": "Deterministic scheduled action runner and pre-flight monitor for the Pi Broadcast Ecosystem",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "tsx watch src/main.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/main.js",
+    "test": "tsx --test tests/**/*.test.ts",
+    "cli": "tsx src/cli.ts"
+  },
+  "bin": {
+    "pitimer": "bin/pitimer.mjs"
+  },
+  "dependencies": {
+    "fastify": "^5.2.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "tsx": "^4.19.3",
+    "typescript": "^5.9.0"
+  },
+  "files": [
+    "dist",
+    "bin",
+    "openapi"
+  ],
+  "pi": {
+    "service": "pitimer",
+    "displayName": "PiTimer",
+    "layer": "Layer 3: Orchestration",
+    "port": 3403,
+    "ports": {},
+    "healthEndpoint": "/health",
+    "envPortVar": "PITIMER_PORT"
+  }
+}

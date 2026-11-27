@@ -1,0 +1,120 @@
+export type StepType = "command" | "wait" | "wait-until" | "wait-for" | "check";
+
+export interface BaseStep {
+  type: StepType;
+  raw: string;
+}
+
+export interface CommandStep extends BaseStep {
+  type: "command";
+  command: string;
+}
+
+export interface WaitStep extends BaseStep {
+  type: "wait";
+  durationMs: number;
+}
+
+export interface WaitUntilStep extends BaseStep {
+  type: "wait-until";
+  targetTime: string; // "HH:MM[:SS]" or ISO
+}
+
+export interface WaitForStep extends BaseStep {
+  type: "wait-for";
+  command: string;
+  expect?: string;
+  expectRegex?: string;
+  expectJson?: string; // "key=value" or "key!=null" or "key"
+  expectExitCode?: number;
+  timeoutMs: number;
+  intervalMs: number;
+  onTimeout: "fail" | "continue";
+}
+
+export interface CheckStep extends BaseStep {
+  type: "check";
+  command: string;
+  expect?: string;
+  expectRegex?: string;
+  expectJson?: string;
+  expectExitCode?: number;
+  elseCommand?: string;
+  failOnMismatch: boolean;
+}
+
+export type Step = CommandStep | WaitStep | WaitUntilStep | WaitForStep | CheckStep;
+
+export interface WarningStage {
+  offsetMinutes: number; // e.g. 30, 15, 5
+  steps: Step[];
+}
+
+export interface TimerSchedule {
+  kind: "once" | "recurring";
+  startAt: string; // e.g. "10:00" or ISO "2026-11-29T10:00:00"
+  endAt?: string;  // e.g. "11:30" or ISO
+  daysOfWeek?: string[]; // ["SUN"], ["MON", "WED"], etc.
+  timezone?: string;
+}
+
+export interface TimerDefinition {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  schedule: TimerSchedule;
+  warnings: WarningStage[];
+  onStart: Step[];
+  onEnd: Step[];
+  onFailure?: Step[];
+  rawScript?: string;
+}
+
+export type MuteMode = "active" | "muted" | "disabled";
+
+export interface MuteState {
+  mode: MuteMode;
+  mutedUntil: string | null; // ISO timestamp
+  reason?: string;
+}
+
+export type RunStatus = "running" | "completed" | "failed" | "cancelled";
+
+export interface RunLogEntry {
+  at: string;
+  stepIndex: number;
+  type: StepType;
+  action: string;
+  ok: boolean;
+  output?: string;
+  error?: string;
+  durationMs: number;
+}
+
+export interface TimerRun {
+  id: string;
+  timerId: string;
+  timerName: string;
+  phase: string; // "warning:30", "onStart", "onEnd", "manual"
+  status: RunStatus;
+  startedAt: string;
+  finishedAt?: string;
+  logs: RunLogEntry[];
+}
+
+export interface TimerStatusSummary {
+  service: "pitimer";
+  mode: string;
+  mute: MuteState;
+  remainingMuteMs: number | null;
+  timersCount: number;
+  activeTimersCount: number;
+  activeRunsCount: number;
+  nextScheduled?: {
+    timerId: string;
+    timerName: string;
+    phase: string;
+    fireAt: string;
+  } | null;
+}

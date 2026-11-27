@@ -1,0 +1,387 @@
+import { StepRunner } from "./runner.js";
+import { TimerStore } from "./store.js";
+import type {
+  MuteState,
+  RunLogEntry,
+  Step,
+  TimerDefinition,
+  TimerRun,
+  TimerStatusSummary,
+} from "./types.js";
+
+export interface SchedulerOptions {
+  store: TimerStore;
+  runner?: StepRunner;
+  tickIntervalMs?: number;
+  now?: () => number;
+  onEvent?: (event: { type: string; data: unknown }) => void;
+}
+
+export interface ScheduledTrigger {
+  timerId: string;
+  timerName: string;
+  phase: string;
+  fireAt: string;
+  fireTimeMs: number;
+  steps: Step[];
+}
+
+export class TimerScheduler {
+  private readonly store: TimerStore;
+  private readonly runner: StepRunner;
+  private readonly now: () => number;
+  private readonly tickIntervalMs: number;
+  private readonly onEvent?: (event: { type: string; data: unknown }) => void;
+  private timer: NodeJS.Timeout | null = null;
+  private readonly activeAbortControllers = new Map<string, AbortController>();
+  // Key format: `${timerId}:${phase}:${occurrenceDateString}`
+  private readonly firedTriggers = new Set<string>();
+
+  constructor(options: SchedulerOptions) {
+    this.store = options.store;
+    this.now = options.now ?? Date.now;
+    this.runner = options.runner ?? new StepRunner({ now: this.now });
+    this.tickIntervalMs = options.tickIntervalMs ?? 1000;
+    this.onEvent = options.onEvent;
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => {
+      void this.tick().catch((err) => {
+        console.error("TimerScheduler tick error:", err);
+      });
+    }, this.tickIntervalMs);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    // Cancel all active runs
+    for (const ctrl of this.activeAbortControllers.values()) {
+      ctrl.abort();
+    }
+    this.activeAbortControllers.clear();
+  }
+
+  getStatusSummary(): TimerStatusSummary {
+    const mute = this.store.getMuteState();
+    const nowMs = this.now();
+    let remainingMuteMs: number | null = null;
+    if (mute.mode === "muted" && mute.mutedUntil) {
+      const until = new Date(mute.mutedUntil).getTime();
+      remainingMuteMs = Math.max(0, until - nowMs);
+    }
+
+    const timers = this.store.listTimers();
+    const activeTimers = timers.filter((t) => t.enabled);
+    const next = this.computeNextTrigger();
+
+    return {
+      service: "pitimer",
+      mode: process.env["PITIMER_MODE"] || "production",
+      mute,
+      remainingMuteMs,
+      timersCount: timers.length,
+      activeTimersCount: activeTimers.length,
+      activeRunsCount: this.activeAbortControllers.size,
+      nextScheduled: next
+        ? {
+            timerId: next.timerId,
+            timerName: next.timerName,
+            phase: next.phase,
+            fireAt: next.fireAt,
+          }
+        : null,
+    };
+  }
+
+  async setMute(
+    durationStr?: string,
+    untilIso?: string,
+    reason?: string,
+    abortRunning = false
+  ): Promise<MuteState> {
+    const nowMs = this.now();
+    let mode: MuteState["mode"] = "muted";
+    let mutedUntil: string | null = null;
+
+    if (durationStr === "permanent" || durationStr === "disabled") {
+      mode = "disabled";
+      mutedUntil = null;
+    } else if (untilIso) {
+      mode = "muted";
+      mutedUntil = new Date(untilIso).toISOString();
+    } else if (durationStr) {
+      const dur = durationStr.toLowerCase().trim();
+      let ms = 0;
+      if (dur === "8h") ms = 8 * 3600 * 1000;
+      else if (dur === "24h" || dur === "1d") ms = 24 * 3600 * 1000;
+      else if (dur === "7d" || dur === "1w" || dur === "week") ms = 7 * 24 * 3600 * 1000;
+      else if (dur.endsWith("h")) ms = (Number.parseFloat(dur.slice(0, -1)) || 0) * 3600 * 1000;
+      else if (dur.endsWith("m")) ms = (Number.parseFloat(dur.slice(0, -1)) || 0) * 60 * 1000;
+      else ms = (Number.parseFloat(dur) || 0) * 1000;
+
+      mutedUntil = new Date(nowMs + ms).toISOString();
+    } else {
+      // Default mute: 8 hours
+      mutedUntil = new Date(nowMs + 8 * 3600 * 1000).toISOString();
+    }
+
+    if (abortRunning) {
+      for (const ctrl of this.activeAbortControllers.values()) {
+        ctrl.abort();
+      }
+      this.activeAbortControllers.clear();
+    }
+
+    const res = this.store.setMute(mode, mutedUntil, reason);
+    this.emitEvent("mute-change", res);
+    return res;
+  }
+
+  unmute(): MuteState {
+    const res = this.store.unmute();
+    this.emitEvent("mute-change", res);
+    return res;
+  }
+
+  computeNextTrigger(fromTimeMs = this.now()): ScheduledTrigger | null {
+    const timers = this.store.listTimers().filter((t) => t.enabled);
+    const triggers: ScheduledTrigger[] = [];
+
+    for (const timer of timers) {
+      const occ = this.computeNextOccurrence(timer, fromTimeMs);
+      if (!occ) continue;
+
+      // 1. Warnings
+      for (const w of timer.warnings) {
+        const warnMs = occ.startMs - w.offsetMinutes * 60 * 1000;
+        if (warnMs >= fromTimeMs - 30000) {
+          triggers.push({
+            timerId: timer.id,
+            timerName: timer.name,
+            phase: `warning:${w.offsetMinutes}`,
+            fireAt: new Date(warnMs).toISOString(),
+            fireTimeMs: warnMs,
+            steps: w.steps,
+          });
+        }
+      }
+
+      // 2. Start
+      if (occ.startMs >= fromTimeMs - 30000) {
+        triggers.push({
+          timerId: timer.id,
+          timerName: timer.name,
+          phase: "onStart",
+          fireAt: new Date(occ.startMs).toISOString(),
+          fireTimeMs: occ.startMs,
+          steps: timer.onStart,
+        });
+      }
+
+      // 3. End
+      if (occ.endMs && occ.endMs >= fromTimeMs - 30000) {
+        triggers.push({
+          timerId: timer.id,
+          timerName: timer.name,
+          phase: "onEnd",
+          fireAt: new Date(occ.endMs).toISOString(),
+          fireTimeMs: occ.endMs,
+          steps: timer.onEnd,
+        });
+      }
+    }
+
+    if (triggers.length === 0) return null;
+    triggers.sort((a, b) => a.fireTimeMs - b.fireTimeMs);
+    return triggers[0] ?? null;
+  }
+
+  computeNextOccurrence(
+    timer: TimerDefinition,
+    fromTimeMs = this.now()
+  ): { startMs: number; endMs?: number; dateKey: string } | null {
+    const sched = timer.schedule;
+    const fromDate = new Date(fromTimeMs);
+
+    if (sched.kind === "once") {
+      const startMs = new Date(sched.startAt).getTime();
+      const endMs = sched.endAt ? new Date(sched.endAt).getTime() : undefined;
+      const dateKey = new Date(startMs).toISOString().split("T")[0]!;
+      return { startMs, endMs, dateKey };
+    }
+
+    // Recurring: "HH:MM[:SS]" on daysOfWeek or every day
+    const [h, m, s] = sched.startAt.split(":").map(Number);
+    const dayNames = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+    // Search ahead up to 14 days
+    for (let dayOffset = 0; dayOffset < 14; dayOffset++) {
+      const candidate = new Date(fromTimeMs);
+      candidate.setDate(candidate.getDate() + dayOffset);
+      candidate.setHours(h || 0, m || 0, s || 0, 0);
+
+      const dayName = dayNames[candidate.getDay()]!;
+      if (sched.daysOfWeek && sched.daysOfWeek.length > 0 && !sched.daysOfWeek.includes(dayName)) {
+        continue;
+      }
+
+      const startMs = candidate.getTime();
+      let endMs: number | undefined;
+
+      if (sched.endAt) {
+        if (sched.endAt.includes(":")) {
+          const [eh, em, es] = sched.endAt.split(":").map(Number);
+          const endCand = new Date(candidate);
+          endCand.setHours(eh || 0, em || 0, es || 0, 0);
+          if (endCand.getTime() < startMs) {
+            endCand.setDate(endCand.getDate() + 1);
+          }
+          endMs = endCand.getTime();
+        } else {
+          // Duration in seconds or ms
+          endMs = startMs + (Number.parseFloat(sched.endAt) || 3600) * 1000;
+        }
+      }
+
+      // If occurrence hasn't ended yet (or start is in future)
+      const isPast = endMs ? endMs < fromTimeMs : startMs < fromTimeMs - 60000;
+      if (!isPast) {
+        const dateKey = candidate.toISOString().split("T")[0]!;
+        return { startMs, endMs, dateKey };
+      }
+    }
+
+    return null;
+  }
+
+  async tick(): Promise<void> {
+    const mute = this.store.getMuteState();
+    if (mute.mode === "disabled" || mute.mode === "muted") {
+      return;
+    }
+
+    const nowMs = this.now();
+    const timers = this.store.listTimers().filter((t) => t.enabled);
+
+    for (const timer of timers) {
+      const occ = this.computeNextOccurrence(timer, nowMs);
+      if (!occ) continue;
+
+      // 1. Warnings
+      for (const w of timer.warnings) {
+        const warnMs = occ.startMs - w.offsetMinutes * 60 * 1000;
+        const key = `${timer.id}:warning:${w.offsetMinutes}:${occ.dateKey}`;
+
+        // Fire if within 30 seconds of target and not fired yet
+        if (!this.firedTriggers.has(key) && Math.abs(nowMs - warnMs) <= 30000 && nowMs >= warnMs) {
+          this.firedTriggers.add(key);
+          void this.executePhase(timer, `warning:${w.offsetMinutes}`, w.steps);
+        }
+      }
+
+      // 2. onStart
+      const startKey = `${timer.id}:onStart:${occ.dateKey}`;
+      if (!this.firedTriggers.has(startKey) && Math.abs(nowMs - occ.startMs) <= 30000 && nowMs >= occ.startMs) {
+        this.firedTriggers.add(startKey);
+        void this.executePhase(timer, "onStart", timer.onStart);
+      }
+
+      // 3. onEnd
+      if (occ.endMs) {
+        const endKey = `${timer.id}:onEnd:${occ.dateKey}`;
+        if (!this.firedTriggers.has(endKey) && Math.abs(nowMs - occ.endMs) <= 30000 && nowMs >= occ.endMs) {
+          this.firedTriggers.add(endKey);
+          void this.executePhase(timer, "onEnd", timer.onEnd);
+        }
+      }
+    }
+
+    // Clean up firedTriggers older than 48 hours to avoid memory leaks
+    if (this.firedTriggers.size > 2000) {
+      this.firedTriggers.clear();
+    }
+  }
+
+  async executePhase(
+    timer: TimerDefinition,
+    phase: string,
+    steps: Step[]
+  ): Promise<TimerRun> {
+    const runId = `run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const runRecord: TimerRun = {
+      id: runId,
+      timerId: timer.id,
+      timerName: timer.name,
+      phase,
+      status: "running",
+      startedAt: new Date(this.now()).toISOString(),
+      logs: [],
+    };
+
+    const abortController = new AbortController();
+    this.activeAbortControllers.set(runId, abortController);
+    this.store.recordRun(runRecord);
+    this.emitEvent("run-start", runRecord);
+
+    try {
+      const ok = await this.runner.runSequence(
+        steps,
+        runRecord,
+        abortController.signal,
+        (entry) => {
+          this.emitEvent("run-log", { runId, entry });
+        }
+      );
+
+      if (!ok && timer.onFailure && timer.onFailure.length > 0 && !abortController.signal.aborted) {
+        // Execute failure fallback steps
+        this.emitEvent("run-failure-handler", { runId, timerId: timer.id });
+        await this.runner.runSequence(
+          timer.onFailure,
+          runRecord,
+          abortController.signal,
+          (entry) => {
+            this.emitEvent("run-log", { runId, entry });
+          }
+        );
+      }
+    } finally {
+      runRecord.finishedAt = new Date(this.now()).toISOString();
+      this.activeAbortControllers.delete(runId);
+      this.store.recordRun(runRecord);
+      this.emitEvent("run-complete", runRecord);
+    }
+
+    return runRecord;
+  }
+
+  cancelRun(runId: string): boolean {
+    const ctrl = this.activeAbortControllers.get(runId);
+    if (!ctrl) return false;
+    ctrl.abort();
+    this.activeAbortControllers.delete(runId);
+
+    const run = this.store.getRun(runId);
+    if (run) {
+      run.status = "cancelled";
+      run.finishedAt = new Date(this.now()).toISOString();
+      this.store.recordRun(run);
+      this.emitEvent("run-complete", run);
+    }
+    return true;
+  }
+
+  private emitEvent(type: string, data: unknown): void {
+    try {
+      this.onEvent?.({ type, data });
+    } catch (err) {
+      console.error("Scheduler event error:", err);
+    }
+  }
+}
