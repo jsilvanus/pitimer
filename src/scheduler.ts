@@ -149,8 +149,69 @@ export class TimerScheduler {
     return res;
   }
 
+  isTimerMuted(timer: TimerDefinition, nowMs = this.now()): boolean {
+    if (!timer.enabled) return true;
+    if (timer.mutedUntil) {
+      const until = new Date(timer.mutedUntil).getTime();
+      if (nowMs < until) return true;
+    }
+    return false;
+  }
+
+  async muteTimer(
+    id: string,
+    durationStr?: string,
+    untilIso?: string,
+    abortRunning = false
+  ): Promise<TimerDefinition | null> {
+    const nowMs = this.now();
+    let disable = false;
+    let mutedUntil: string | null = null;
+
+    if (durationStr === "permanent" || durationStr === "disabled") {
+      disable = true;
+      mutedUntil = null;
+    } else if (untilIso) {
+      mutedUntil = new Date(untilIso).toISOString();
+    } else if (durationStr) {
+      const dur = durationStr.toLowerCase().trim();
+      let ms = 0;
+      if (dur === "1h") ms = 1 * 3600 * 1000;
+      else if (dur === "8h") ms = 8 * 3600 * 1000;
+      else if (dur === "24h" || dur === "1d") ms = 24 * 3600 * 1000;
+      else if (dur === "7d" || dur === "1w" || dur === "week") ms = 7 * 24 * 3600 * 1000;
+      else if (dur.endsWith("h")) ms = (Number.parseFloat(dur.slice(0, -1)) || 0) * 3600 * 1000;
+      else if (dur.endsWith("m")) ms = (Number.parseFloat(dur.slice(0, -1)) || 0) * 60 * 1000;
+      else ms = (Number.parseFloat(dur) || 0) * 1000;
+
+      mutedUntil = new Date(nowMs + ms).toISOString();
+    } else {
+      // Default per-timer snooze: 1 hour
+      mutedUntil = new Date(nowMs + 1 * 3600 * 1000).toISOString();
+    }
+
+    if (abortRunning) {
+      for (const [k, ctrl] of this.activeAbortControllers.entries()) {
+        if (k.startsWith(`${id}:`)) {
+          ctrl.abort();
+          this.activeAbortControllers.delete(k);
+        }
+      }
+    }
+
+    const res = this.store.muteTimer(id, mutedUntil, disable);
+    if (res) this.emitEvent("timer-mute", { timerId: id, mutedUntil: res.mutedUntil, enabled: res.enabled });
+    return res;
+  }
+
+  unmuteTimer(id: string): TimerDefinition | null {
+    const res = this.store.unmuteTimer(id);
+    if (res) this.emitEvent("timer-mute", { timerId: id, mutedUntil: null, enabled: true });
+    return res;
+  }
+
   computeNextTrigger(fromTimeMs = this.now()): ScheduledTrigger | null {
-    const timers = this.store.listTimers().filter((t) => t.enabled);
+    const timers = this.store.listTimers().filter((t) => !this.isTimerMuted(t, fromTimeMs));
     const triggers: ScheduledTrigger[] = [];
 
     for (const timer of timers) {
@@ -267,7 +328,7 @@ export class TimerScheduler {
     }
 
     const nowMs = this.now();
-    const timers = this.store.listTimers().filter((t) => t.enabled);
+    const timers = this.store.listTimers().filter((t) => !this.isTimerMuted(t, nowMs));
 
     for (const timer of timers) {
       const occ = this.computeNextOccurrence(timer, nowMs);

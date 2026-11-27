@@ -63,6 +63,7 @@ export interface TimerDefinition {
   name: string;
   description?: string;
   enabled: boolean;
+  mutedUntil?: string | null;
   schedule: TimerSchedule;
   warnings: WarningStage[];
   onStart: Step[];

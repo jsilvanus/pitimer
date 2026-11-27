@@ -171,6 +171,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
         name: body.name ?? existing?.name ?? "Updated Timer",
         description: body.description ?? existing?.description,
         enabled: body.enabled ?? existing?.enabled ?? true,
+        mutedUntil: body.mutedUntil !== undefined ? body.mutedUntil : existing?.mutedUntil,
         schedule: body.schedule ?? existing?.schedule ?? { kind: "recurring", startAt: "10:00" },
         warnings: body.warnings ?? existing?.warnings ?? [],
         onStart: body.onStart ?? existing?.onStart ?? [],
@@ -194,7 +195,41 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     return reply.code(204).send();
   });
 
-  // 4. Execution & Cancellation
+  // 4. Per-Timer Mute & Snooze
+  app.post<{ Params: { id: string } }>("/api/v1/timers/:id/mute", async (request, reply) => {
+    const { id } = request.params;
+    const body = (request.body as {
+      duration?: string;
+      until?: string;
+      abortRunning?: boolean;
+    }) || {};
+    const res = await scheduler.muteTimer(id, body.duration, body.until, body.abortRunning);
+    if (!res) {
+      return reply.code(404).send({ error: { code: "NOT_FOUND", message: `Timer ${id} not found` } });
+    }
+    return {
+      timer: {
+        ...res,
+        scriptText: serializeTimerScript(res),
+      },
+    };
+  });
+
+  app.post<{ Params: { id: string } }>("/api/v1/timers/:id/unmute", async (request, reply) => {
+    const { id } = request.params;
+    const res = scheduler.unmuteTimer(id);
+    if (!res) {
+      return reply.code(404).send({ error: { code: "NOT_FOUND", message: `Timer ${id} not found` } });
+    }
+    return {
+      timer: {
+        ...res,
+        scriptText: serializeTimerScript(res),
+      },
+    };
+  });
+
+  // 5. Execution & Cancellation
   app.post<{ Params: { id: string } }>("/api/v1/timers/:id/run", async (request, reply) => {
     const timer = store.getTimer(request.params.id);
     if (!timer) {

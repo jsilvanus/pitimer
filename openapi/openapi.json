@@ -144,6 +144,47 @@
         }
       }
     },
+    "/api/v1/timers/{id}/mute": {
+      "parameters": [
+        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "muteTimer",
+        "summary": "Mute or snooze a specific timer",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "duration": { "type": "string", "example": "1h" },
+                  "until": { "type": "string", "format": "date-time" },
+                  "abortRunning": { "type": "boolean" }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": { "description": "Updated timer definition" },
+          "404": { "description": "Not found" }
+        }
+      }
+    },
+    "/api/v1/timers/{id}/unmute": {
+      "parameters": [
+        { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }
+      ],
+      "post": {
+        "operationId": "unmuteTimer",
+        "summary": "Unmute a specific timer",
+        "responses": {
+          "200": { "description": "Updated timer definition" },
+          "404": { "description": "Not found" }
+        }
+      }
+    },
     "/api/v1/timers/{id}/run": {
       "parameters": [
         { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } }

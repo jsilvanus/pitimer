@@ -178,6 +178,28 @@ echo live`);
   assert.equal(status.mute.mode, "disabled");
 
   scheduler.unmute();
+
+  // Test Single Timer Mute (1h, 8h, 24h)
+  const mutedTimer = await scheduler.muteTimer("sunday-1", "1h");
+  assert.ok(mutedTimer?.mutedUntil);
+  assert.equal(scheduler.isTimerMuted(mutedTimer!, simTime), true);
+  // Next trigger should be null because the only timer is muted
+  assert.equal(scheduler.computeNextTrigger(simTime), null);
+
+  // Test Single Timer Unmute
+  const unmutedTimer = scheduler.unmuteTimer("sunday-1");
+  assert.equal(unmutedTimer?.mutedUntil, null);
+  assert.equal(scheduler.isTimerMuted(unmutedTimer!, simTime), false);
+  assert.ok(scheduler.computeNextTrigger(simTime));
+
+  // Test Single Timer Totally Disabled
+  const disabledTimer = await scheduler.muteTimer("sunday-1", "disabled");
+  assert.equal(disabledTimer?.enabled, false);
+  assert.equal(scheduler.isTimerMuted(disabledTimer!, simTime), true);
+  assert.equal(scheduler.computeNextTrigger(simTime), null);
+
+  // Re-enable
+  scheduler.unmuteTimer("sunday-1");
 });
 
 test("Fastify app serves REST API correctly", async () => {
@@ -227,6 +249,23 @@ echo test`,
   });
   assert.equal(muteRes.statusCode, 200);
   assert.equal(muteRes.json().mode, "muted");
+
+  // Single timer mute endpoint
+  const singleMuteRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/timers/test-1/mute",
+    payload: { duration: "1h" },
+  });
+  assert.equal(singleMuteRes.statusCode, 200);
+  assert.ok(singleMuteRes.json().timer.mutedUntil);
+
+  // Single timer unmute endpoint
+  const singleUnmuteRes = await app.inject({
+    method: "POST",
+    url: "/api/v1/timers/test-1/unmute",
+  });
+  assert.equal(singleUnmuteRes.statusCode, 200);
+  assert.equal(singleUnmuteRes.json().timer.mutedUntil, null);
 
   await app.close();
 });

@@ -20,8 +20,10 @@ USAGE:
 
 COMMANDS:
   status                    Show scheduler state, global mute, and next scheduled trigger
-  mute [8h|24h|7d|perm]     Mute all timers (default: 8h, perm = disabled indefinitely)
-  unmute                    Unmute all timers immediately
+  mute [id] [1h|8h|24h|perm] Mute all timers or a specific timer (default: 8h global / 1h per-timer)
+  unmute [id]               Unmute all timers or a specific timer immediately
+  disable <id>              Totally disable a specific timer
+  enable <id>               Re-enable an inactive or disabled timer
   list                      List all timers and their next fire times
   show <id>                 Show timer details and DSL script
   apply <file.timer>        Create or update timer from DSL text file
@@ -67,10 +69,28 @@ async function main(): Promise<void> {
   if (cmd === "status") {
     out = await call("GET", "/api/v1/timers/status");
   } else if (cmd === "mute") {
-    const dur = a || "8h";
-    out = await call("POST", "/api/v1/timers/mute", { duration: dur });
+    const isDuration = (val?: string) => Boolean(val && (/^\d+[hmsd]$/i.test(val) || val === "perm" || val === "permanent" || val === "disabled" || val === "week" || val === "1w"));
+    if (a && b) {
+      // pitimer mute <id> <duration>
+      out = await call("POST", `/api/v1/timers/${encodeURIComponent(a)}/mute`, { duration: b });
+    } else if (a && !isDuration(a)) {
+      // pitimer mute <id> (default 1h)
+      out = await call("POST", `/api/v1/timers/${encodeURIComponent(a)}/mute`, { duration: "1h" });
+    } else {
+      // global mute: pitimer mute [duration]
+      const dur = a || "8h";
+      out = await call("POST", "/api/v1/timers/mute", { duration: dur });
+    }
   } else if (cmd === "unmute") {
-    out = await call("POST", "/api/v1/timers/unmute");
+    if (a) {
+      out = await call("POST", `/api/v1/timers/${encodeURIComponent(a)}/unmute`);
+    } else {
+      out = await call("POST", "/api/v1/timers/unmute");
+    }
+  } else if (cmd === "disable" && a) {
+    out = await call("POST", `/api/v1/timers/${encodeURIComponent(a)}/mute`, { duration: "disabled" });
+  } else if (cmd === "enable" && a) {
+    out = await call("POST", `/api/v1/timers/${encodeURIComponent(a)}/unmute`);
   } else if (cmd === "list") {
     out = await call("GET", "/api/v1/timers");
   } else if (cmd === "show" && a) {

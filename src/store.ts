@@ -101,6 +101,28 @@ export class TimerStore {
     return deleted;
   }
 
+  muteTimer(id: string, mutedUntil: string | null, disable = false): TimerDefinition | null {
+    const timer = this.timers.get(id);
+    if (!timer) return null;
+    if (disable) {
+      timer.enabled = false;
+      timer.mutedUntil = null;
+    } else {
+      timer.mutedUntil = mutedUntil;
+    }
+    this.persistTimers();
+    return timer;
+  }
+
+  unmuteTimer(id: string): TimerDefinition | null {
+    const timer = this.timers.get(id);
+    if (!timer) return null;
+    timer.enabled = true;
+    timer.mutedUntil = null;
+    this.persistTimers();
+    return timer;
+  }
+
   getMuteState(): MuteState {
     // Check if mutedUntil expired
     if (this.muteState.mode === "muted" && this.muteState.mutedUntil) {

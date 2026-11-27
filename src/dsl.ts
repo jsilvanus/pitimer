@@ -185,6 +185,7 @@ export function parseTimerScript(script: string, fallbackId?: string): TimerDefi
   let id = fallbackId || `timer-${Date.now()}`;
   let description: string | undefined;
   let enabled = true;
+  let mutedUntil: string | undefined;
   let schedule: TimerSchedule = { kind: "recurring", startAt: "10:00" };
   const warnings: WarningStage[] = [];
   const onStart: Step[] = [];
@@ -236,6 +237,10 @@ export function parseTimerScript(script: string, fallbackId?: string): TimerDefi
     }
     if (line === "@enabled") {
       enabled = true;
+      continue;
+    }
+    if (line.startsWith("@muted-until ")) {
+      mutedUntil = line.slice("@muted-until ".length).trim();
       continue;
     }
     if (line.startsWith("@start ")) {
@@ -306,6 +311,7 @@ export function parseTimerScript(script: string, fallbackId?: string): TimerDefi
     name,
     description,
     enabled,
+    mutedUntil: mutedUntil || undefined,
     schedule,
     warnings,
     onStart,
@@ -321,6 +327,7 @@ export function serializeTimerScript(timer: TimerDefinition): string {
   lines.push(`@id ${timer.id}`);
   if (timer.description) lines.push(`@desc ${timer.description}`);
   if (!timer.enabled) lines.push("@disabled");
+  if (timer.mutedUntil) lines.push(`@muted-until ${timer.mutedUntil}`);
 
   const sched = timer.schedule;
   if (sched.daysOfWeek && sched.daysOfWeek.length > 0) {
