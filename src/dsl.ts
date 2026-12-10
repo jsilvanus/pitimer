@@ -179,6 +179,14 @@ export function serializeSteps(steps: Step[]): string {
   return steps.map((s) => s.raw).join("\n");
 }
 
+// When a step fails:
+// Within one phase (@on-start, @on-end, or a warning stage), the first step that fails
+// stops that phase. The steps after it are not run, and the run status is set to "failed".
+// If the timer has an @on-failure section, its steps run next, logged in the same run record.
+// If those steps all succeed, the run status is set back to "completed", so read the logs
+// as well as the status. Each run, with its step logs and errors, is recorded in runs.json
+// in the data directory. Other phases are separate runs: a failed @on-start does not stop
+// @on-end from firing at its scheduled time.
 export function parseTimerScript(script: string, fallbackId?: string): TimerDefinition {
   const lines = script.split("\n");
   let name = "Untitled Timer";
