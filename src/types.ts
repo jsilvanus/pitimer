@@ -1,8 +1,13 @@
 export type StepType = "command" | "wait" | "wait-until" | "wait-for" | "check";
 
+// "fail" (default): a failing step ends its phase.
+// "continue": a failing step is logged as failed and the phase keeps going.
+export type OnErrorMode = "fail" | "continue";
+
 export interface BaseStep {
   type: StepType;
   raw: string;
+  onError: OnErrorMode;
 }
 
 export interface CommandStep extends BaseStep {
@@ -68,6 +73,10 @@ export interface TimerDefinition {
   warnings: WarningStage[];
   onStart: Step[];
   onEnd: Step[];
+  // Phase-level onError: "fail" (default) sends a failed phase to @on-failure;
+  // "continue" never does. Independent of wait-for --on-timeout.
+  onStartError?: OnErrorMode;
+  onEndError?: OnErrorMode;
   onFailure?: Step[];
   rawScript?: string;
 }
@@ -88,6 +97,8 @@ export interface RunLogEntry {
   type: StepType;
   action: string;
   ok: boolean;
+  // true when the step failed but its onError was "continue", so the phase kept going
+  continued?: boolean;
   output?: string;
   error?: string;
   durationMs: number;

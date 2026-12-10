@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseTimerScript, serializeTimerScript, parseStepLine } from "../src/dsl.js";
+import { parseTimerScript, serializeTimerScript, serializeStepLine, parseStepLine } from "../src/dsl.js";
 import { StepRunner, evaluateJsonExpression, matchesExpectation } from "../src/runner.js";
 import { TimerStore } from "../src/store.js";
 import { TimerScheduler } from "../src/scheduler.js";
 import { buildApp } from "../src/app.js";
-import type { CheckStep, WaitForStep } from "../src/types.js";
+import type { CheckStep, CommandExecResult, WaitForStep } from "../src/types.js";
 
 test("evaluateJsonExpression supports equality, inequality, and presence", () => {
   const json = JSON.stringify({
@@ -268,4 +268,191 @@ echo test`,
   assert.equal(singleUnmuteRes.json().timer.mutedUntil, null);
 
   await app.close();
+});
+
+// Commands starting with "bad" exit 1; everything else succeeds. Records what ran.
+function makeFailingExecutor(executed: string[]) {
+  return async (cmd: string): Promise<CommandExecResult> => {
+    executed.push(cmd);
+    if (cmd.startsWith("bad")) return { exitCode: 1, stdout: "", stderr: "boom" };
+    return { exitCode: 0, stdout: "OK", stderr: "" };
+  };
+}
+
+function makeScheduler(executed: string[]) {
+  const store = new TimerStore({ dataDir: null, now: () => 0 });
+  const runner = new StepRunner({ executor: makeFailingExecutor(executed) });
+  const scheduler = new TimerScheduler({ store, runner });
+  return { store, scheduler };
+}
+
+test("onError defaults to fail for steps and phases, and existing timers behave as before", async () => {
+  const script = `@timer Default
+@id default-1
+@start 10:00
+@on-start
+bad
+echo never
+@on-end
+echo end
+@on-failure
+echo handler`;
+
+  const parsed = parseTimerScript(script);
+  assert.equal(parsed.onStartError, "fail");
+  assert.equal(parsed.onEndError, "fail");
+  for (const step of parsed.onStart) assert.equal(step.onError, "fail");
+
+  const reserialized = serializeTimerScript(parsed);
+  assert.ok(!reserialized.includes("--on-error"));
+  assert.ok(!reserialized.includes("@on-start-error"));
+  assert.ok(!reserialized.includes("@on-end-error"));
+
+  const executed: string[] = [];
+  const { store, scheduler } = makeScheduler(executed);
+  store.saveTimer(parsed);
+  const run = await scheduler.executePhase(parsed, "onStart", parsed.onStart);
+
+  // The failing "fail" step ends the phase, so "echo never" does not run
+  assert.ok(!executed.includes("echo never"));
+  assert.equal(run.logs[0]?.ok, false);
+  assert.equal(run.logs[0]?.continued, undefined);
+  // @on-failure runs in the same run record and succeeds, so status is back to completed
+  assert.ok(executed.includes("echo handler"));
+  assert.equal(run.logs.length, 2);
+  assert.equal(run.status, "completed");
+});
+
+test("a continue step that fails is logged as failed and the phase keeps going", async () => {
+  const script = `@timer Continue Step
+@id continue-step-1
+@start 10:00
+@on-start
+bad --on-error continue
+echo after
+wait-for bad --expect ok --timeout 10ms --interval 5ms --on-error continue
+check bad --expect OK --on-error continue
+echo last
+@on-failure
+echo handler`;
+
+  const parsed = parseTimerScript(script);
+  assert.deepEqual(parsed.onStart.map((s) => s.onError), ["continue", "fail", "continue", "continue", "fail"]);
+
+  const executed: string[] = [];
+  const { scheduler } = makeScheduler(executed);
+  const run = await scheduler.executePhase(parsed, "onStart", parsed.onStart);
+
+  assert.ok(executed.includes("echo after"));
+  assert.ok(executed.includes("echo last"));
+  assert.equal(run.logs.length, 5);
+  assert.equal(run.logs[0]?.ok, false);
+  assert.equal(run.logs[0]?.continued, true);
+  assert.equal(run.logs[1]?.ok, true);
+  assert.equal(run.logs[2]?.continued, true); // wait-for timed out
+  assert.equal(run.logs[3]?.continued, true); // check mismatch
+  assert.equal(run.logs[4]?.ok, true);
+  // Continued failures do not set the run to failed, and do not trigger @on-failure
+  assert.equal(run.status, "completed");
+  assert.ok(!executed.includes("echo handler"));
+});
+
+test("a phase set to fail that fails triggers @on-failure", async () => {
+  const script = `@timer Phase Fail
+@id phase-fail-1
+@start 10:00
+@on-start-error fail
+@on-start
+bad
+echo never
+@on-failure
+echo handler`;
+
+  const parsed = parseTimerScript(script);
+  assert.equal(parsed.onStartError, "fail");
+
+  const executed: string[] = [];
+  const { scheduler } = makeScheduler(executed);
+  const run = await scheduler.executePhase(parsed, "onStart", parsed.onStart);
+
+  assert.ok(executed.includes("echo handler"));
+  assert.ok(!executed.includes("echo never"));
+  assert.equal(run.logs.length, 2);
+});
+
+test("a phase set to continue does not trigger @on-failure, even when a step fails", async () => {
+  const script = `@timer Phase Continue
+@id phase-continue-1
+@start 10:00
+@on-end-error continue
+@on-end
+bad
+echo never
+@on-failure
+echo handler`;
+
+  const parsed = parseTimerScript(script);
+  assert.equal(parsed.onEndError, "continue");
+
+  const executed: string[] = [];
+  const { scheduler } = makeScheduler(executed);
+  const run = await scheduler.executePhase(parsed, "onEnd", parsed.onEnd);
+
+  assert.ok(!executed.includes("echo handler"));
+  assert.ok(!executed.includes("echo never"));
+  // The "fail" step still ends its phase, so the run itself is recorded as failed
+  assert.equal(run.status, "failed");
+  assert.equal(run.logs.length, 1);
+});
+
+test("onError and phase fields survive a DSL round-trip, separate from wait-for --on-timeout", () => {
+  const script = `@timer Round Trip
+@id round-trip-1
+@start SUN 10:00
+@on-start-error continue
+@on-end-error fail
+@on-start
+wait-for pingcheck --expect ok --timeout 1s --interval 100ms --on-timeout continue
+bad --on-error continue
+check status --expect OK --on-error continue --else echo fallback
+wait 1s
+@on-end
+echo end --on-error fail
+@on-failure
+echo handler`;
+
+  const first = parseTimerScript(script);
+  assert.equal(first.onStartError, "continue");
+  assert.equal(first.onEndError, "fail");
+
+  const waitFor = first.onStart[0] as WaitForStep;
+  assert.equal(waitFor.onTimeout, "continue"); // --on-timeout is unchanged
+  assert.equal(waitFor.onError, "fail"); // and it does not set --on-error
+  assert.equal(waitFor.command, "pingcheck");
+  assert.equal(first.onStart[1]?.onError, "continue");
+  assert.equal(first.onStart[1]?.command, "bad");
+  assert.equal(first.onStart[2]?.onError, "continue");
+  assert.equal((first.onStart[2] as CheckStep).command, "status");
+  assert.equal(first.onStart[3]?.onError, "fail");
+  assert.equal(first.onEnd[0]?.command, "echo end");
+
+  const text = serializeTimerScript(first);
+  assert.ok(text.includes("@on-start-error continue"));
+  assert.ok(!text.includes("@on-end-error"));
+  assert.ok(text.includes("bad --on-error continue"));
+
+  const second = parseTimerScript(text);
+  assert.equal(second.onStartError, "continue");
+  assert.equal(second.onEndError, "fail");
+  assert.deepEqual(
+    second.onStart.map((s) => [s.type, s.onError]),
+    first.onStart.map((s) => [s.type, s.onError])
+  );
+  assert.equal(serializeTimerScript(second), text);
+});
+
+test("an onError set through the API object is written back even if raw has no flag", () => {
+  const step = parseStepLine("bad")!;
+  assert.equal(serializeStepLine(step), "bad");
+  assert.equal(serializeStepLine({ ...step, onError: "continue" }), "bad --on-error continue");
 });

@@ -132,6 +132,8 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
         warnings: body.warnings || [],
         onStart: body.onStart || [],
         onEnd: body.onEnd || [],
+        onStartError: body.onStartError ?? "fail",
+        onEndError: body.onEndError ?? "fail",
         onFailure: body.onFailure,
       };
     } else {
@@ -176,6 +178,8 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
         warnings: body.warnings ?? existing?.warnings ?? [],
         onStart: body.onStart ?? existing?.onStart ?? [],
         onEnd: body.onEnd ?? existing?.onEnd ?? [],
+        onStartError: body.onStartError ?? existing?.onStartError ?? "fail",
+        onEndError: body.onEndError ?? existing?.onEndError ?? "fail",
         onFailure: body.onFailure ?? existing?.onFailure,
       };
     }

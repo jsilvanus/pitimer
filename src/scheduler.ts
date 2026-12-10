@@ -400,7 +400,19 @@ export class TimerScheduler {
         }
       );
 
-      if (!ok && timer.onFailure && timer.onFailure.length > 0 && !abortController.signal.aborted) {
+      // Only a phase set to "fail" (the default) hands a failure to @on-failure.
+      // Warning stages have no phase-level setting, so they always count as "fail".
+      const phaseOnError =
+        phase === "onStart" ? timer.onStartError : phase === "onEnd" ? timer.onEndError : undefined;
+      const failureRoutesToOnFailure = phaseOnError !== "continue";
+
+      if (
+        !ok &&
+        failureRoutesToOnFailure &&
+        timer.onFailure &&
+        timer.onFailure.length > 0 &&
+        !abortController.signal.aborted
+      ) {
         // Execute failure fallback steps
         this.emitEvent("run-failure-handler", { runId, timerId: timer.id });
         await this.runner.runSequence(
