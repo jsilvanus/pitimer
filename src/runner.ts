@@ -298,10 +298,16 @@ export class StepRunner {
         };
       }
 
+      // A failed step with onError "continue" is logged as failed and the phase keeps going.
+      // Only a failed "fail" step ends the phase and sets the run status to "failed".
+      if (!logEntry.ok && step.onError === "continue") {
+        logEntry.continued = true;
+      }
+
       runRecord.logs.push(logEntry);
       onStepLogged?.(logEntry);
 
-      if (!logEntry.ok) {
+      if (!logEntry.ok && !logEntry.continued) {
         runRecord.status = "failed";
         return false;
       }

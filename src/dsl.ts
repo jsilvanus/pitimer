@@ -1,6 +1,7 @@
 import type {
   CheckStep,
   CommandStep,
+  OnErrorMode,
   Step,
   TimerDefinition,
   TimerSchedule,
@@ -9,6 +10,29 @@ import type {
   WaitUntilStep,
   WarningStage,
 } from "./types.js";
+
+// Per-step error handling (see the "Error handling" comment above parseTimerScript).
+//   <any step line> --on-error continue
+//   <any step line> --on-error fail        (default)
+// The flag may appear anywhere on the line and is removed before the step is parsed.
+// Any value other than "continue" means "fail", the same rule as wait-for --on-timeout.
+// This is a different flag from wait-for --on-timeout, which only changes what a timed-out
+// wait-for reports; --on-error applies to any step whose result is a failure.
+const ON_ERROR_FLAG = /\s*--on-error\s+(\S+)/i;
+
+function parseOnErrorValue(val: string | undefined): OnErrorMode {
+  const v = (val ?? "").replace(/^["']|["']$/g, "").toLowerCase();
+  return v === "continue" ? "continue" : "fail";
+}
+
+function extractOnError(line: string): { body: string; onError: OnErrorMode } {
+  const match = ON_ERROR_FLAG.exec(line);
+  if (!match) return { body: line, onError: "fail" };
+  return {
+    body: line.replace(ON_ERROR_FLAG, "").trim(),
+    onError: parseOnErrorValue(match[1]),
+  };
+}
 
 function parseDuration(val: string): number {
   val = val.trim().toLowerCase();
@@ -24,26 +48,32 @@ export function parseStepLine(line: string): Step | null {
   const trimmed = line.trim();
   if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("//")) return null;
 
-  if (trimmed.startsWith("wait-until ")) {
-    const targetTime = trimmed.slice("wait-until ".length).trim();
+  // raw keeps the line as written (so serialization round-trips); text is the line
+  // without the --on-error flag, and is what the step parsing below works on.
+  const { body: text, onError } = extractOnError(trimmed);
+
+  if (text.startsWith("wait-until ")) {
+    const targetTime = text.slice("wait-until ".length).trim();
     return {
       type: "wait-until",
       raw: trimmed,
+      onError,
       targetTime,
     } as WaitUntilStep;
   }
 
-  if (trimmed.startsWith("wait ")) {
-    const rawDur = trimmed.slice("wait ".length).trim();
+  if (text.startsWith("wait ")) {
+    const rawDur = text.slice("wait ".length).trim();
     return {
       type: "wait",
       raw: trimmed,
+      onError,
       durationMs: parseDuration(rawDur),
     } as WaitStep;
   }
 
-  if (trimmed.startsWith("wait-for ")) {
-    const rest = trimmed.slice("wait-for ".length).trim();
+  if (text.startsWith("wait-for ")) {
+    const rest = text.slice("wait-for ".length).trim();
     // Parse flags out: --expect, --expect-regex, --expect-json, --expect-exit, --timeout, --interval, --on-timeout
     let command = rest;
     let expect: string | undefined;
@@ -91,6 +121,7 @@ export function parseStepLine(line: string): Step | null {
     return {
       type: "wait-for",
       raw: trimmed,
+      onError,
       command,
       expect,
       expectRegex,
@@ -102,8 +133,8 @@ export function parseStepLine(line: string): Step | null {
     } as WaitForStep;
   }
 
-  if (trimmed.startsWith("check ")) {
-    const rest = trimmed.slice("check ".length).trim();
+  if (text.startsWith("check ")) {
+    const rest = text.slice("check ".length).trim();
     const matchTokens = rest.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
     const cmdTokens: string[] = [];
     const elseTokens: string[] = [];
@@ -141,6 +172,7 @@ export function parseStepLine(line: string): Step | null {
     return {
       type: "check",
       raw: trimmed,
+      onError,
       command: cmdTokens.join(" "),
       expect,
       expectRegex,
@@ -154,7 +186,8 @@ export function parseStepLine(line: string): Step | null {
   return {
     type: "command",
     raw: trimmed,
-    command: trimmed,
+    onError,
+    command: text,
   } as CommandStep;
 }
 
@@ -175,10 +208,45 @@ export function parseSteps(text: string): Step[] {
   return steps;
 }
 
-export function serializeSteps(steps: Step[]): string {
-  return steps.map((s) => s.raw).join("\n");
+// Writes a step line back. The --on-error flag is taken from the step's onError field, not
+// from raw, so a step edited through the API keeps its setting even if raw is stale.
+export function serializeStepLine(step: Step): string {
+  const base = (step.raw ?? "").replace(ON_ERROR_FLAG, "").trim();
+  return step.onError === "continue" ? `${base} --on-error continue` : base;
 }
 
+export function serializeSteps(steps: Step[]): string {
+  return steps.map(serializeStepLine).join("\n");
+}
+
+// Error handling
+//
+// Per step (any step type: command, wait, wait-until, wait-for, check):
+//   <step line> --on-error continue    a failure is logged as failed, and the phase keeps going
+//   <step line> --on-error fail        default; a failure ends the phase
+//
+// Per phase (@on-start and @on-end), as a directive line anywhere in the script:
+//   @on-start-error continue           a failed @on-start never runs @on-failure
+//   @on-start-error fail               default; a failed @on-start runs @on-failure
+//   @on-end-error continue / fail      the same, for @on-end
+//
+// Rules:
+// - A "fail" step that fails ends its phase. The steps after it are not run, and the run
+//   status is set to "failed".
+// - A "continue" step that fails is logged with ok=false and continued=true. The phase keeps
+//   going, and the run status is not set to "failed" by that step alone.
+// - A phase set to "fail" that ends in failure runs the timer's @on-failure steps, logged in
+//   the same run record. If those steps succeed, the status is set back to "completed", so
+//   read the logs as well as the status.
+// - A phase set to "continue" never runs @on-failure, even if one of its "fail" steps fails.
+//   Its run status is still set to "failed" in that case, so the failure shows in runs.json.
+// - Warning stages always use the default phase behaviour, which is "fail".
+// - --on-error is not the same as wait-for --on-timeout. --on-timeout only changes what a
+//   timed-out wait-for reports, and it is unchanged by this.
+//
+// Each run, with its step logs and errors, is recorded in runs.json in the data directory.
+// Other phases are separate runs: a failed @on-start does not stop @on-end from firing at
+// its scheduled time.
 export function parseTimerScript(script: string, fallbackId?: string): TimerDefinition {
   const lines = script.split("\n");
   let name = "Untitled Timer";
@@ -191,6 +259,8 @@ export function parseTimerScript(script: string, fallbackId?: string): TimerDefi
   const onStart: Step[] = [];
   const onEnd: Step[] = [];
   let onFailure: Step[] | undefined;
+  let onStartError: OnErrorMode = "fail";
+  let onEndError: OnErrorMode = "fail";
 
   type Section = "header" | "onStart" | "onEnd" | "onFailure" | `warning:${number}`;
   let currentSection: Section = "header";
@@ -271,6 +341,14 @@ export function parseTimerScript(script: string, fallbackId?: string): TimerDefi
       schedule.endAt = parts.length >= 2 ? parts[1] : parts[0];
       continue;
     }
+    if (line.startsWith("@on-start-error ")) {
+      onStartError = parseOnErrorValue(line.slice("@on-start-error ".length).trim());
+      continue;
+    }
+    if (line.startsWith("@on-end-error ")) {
+      onEndError = parseOnErrorValue(line.slice("@on-end-error ".length).trim());
+      continue;
+    }
 
     // Section headers
     if (line.startsWith("@warning ")) {
@@ -316,6 +394,8 @@ export function parseTimerScript(script: string, fallbackId?: string): TimerDefi
     warnings,
     onStart,
     onEnd,
+    onStartError,
+    onEndError,
     onFailure,
     rawScript: script,
   };
@@ -343,12 +423,16 @@ export function serializeTimerScript(timer: TimerDefinition): string {
     }
   }
 
+  // Phase onError is written only when it is "continue", so default timers serialize as before
+  if (timer.onStartError === "continue") lines.push("@on-start-error continue");
+  if (timer.onEndError === "continue") lines.push("@on-end-error continue");
+
   // Warnings
   for (const w of timer.warnings) {
     lines.push("");
     lines.push(`@warning -${w.offsetMinutes}m`);
     for (const step of w.steps) {
-      lines.push(step.raw);
+      lines.push(serializeStepLine(step));
     }
   }
 
@@ -357,7 +441,7 @@ export function serializeTimerScript(timer: TimerDefinition): string {
     lines.push("");
     lines.push("@on-start");
     for (const step of timer.onStart) {
-      lines.push(step.raw);
+      lines.push(serializeStepLine(step));
     }
   }
 
@@ -366,7 +450,7 @@ export function serializeTimerScript(timer: TimerDefinition): string {
     lines.push("");
     lines.push("@on-end");
     for (const step of timer.onEnd) {
-      lines.push(step.raw);
+      lines.push(serializeStepLine(step));
     }
   }
 
@@ -375,7 +459,7 @@ export function serializeTimerScript(timer: TimerDefinition): string {
     lines.push("");
     lines.push("@on-failure");
     for (const step of timer.onFailure) {
-      lines.push(step.raw);
+      lines.push(serializeStepLine(step));
     }
   }
 
