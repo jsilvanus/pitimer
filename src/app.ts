@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { readFileSync } from "node:fs";
 import { parseTimerScript, serializeTimerScript } from "./dsl.js";
+import { buildTimerHandoffMarkdown } from "./handoff.js";
 import { TimerScheduler } from "./scheduler.js";
 import { TimerStore } from "./store.js";
 import type { TimerDefinition } from "./types.js";
@@ -60,6 +61,9 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   });
 
   app.get("/health", async () => ({ status: "ok", service: "pitimer" }));
+
+  // "Copy for AI" handoff for the DSL, built from the parser rules at request time (markdown).
+  app.get("/api/v1/handoff", async (_request, reply) => reply.type("text/markdown; charset=utf-8").send(buildTimerHandoffMarkdown()));
 
   app.get("/openapi.json", async (_req, reply) => {
     try {
