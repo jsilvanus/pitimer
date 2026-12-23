@@ -253,3 +253,35 @@ test("off mode behaves as before: reads open, writes need a key when one is conf
     await app.close();
   }
 });
+
+test("off mode: saving a pisound timer needs two confirmations, but a plain timer still saves", async () => {
+  const { app, store } = await authedApp("off");
+  try {
+    const sound = { scriptText: "@timer Snd\n@id snd-off\n@start 10:00\n@on-start\npisound status\n" };
+    let res = await app.inject({ method: "POST", url: "/api/v1/timers", headers: { authorization: "Bearer k-operate" }, payload: sound });
+    assert.equal(res.statusCode, 400);
+    assert.match(res.body, /two confirmations/);
+    assert.equal(store.getTimer("snd-off"), undefined);
+
+    const fp = soundFingerprint(parseTimerScript(sound.scriptText) as TimerDefinition, offPolicy());
+    res = await app.inject({
+      method: "POST",
+      url: "/api/v1/timers",
+      headers: { authorization: "Bearer k-operate" },
+      payload: { ...sound, soundApproval: { fingerprint: fp, confirmedBy: ["Juha", "Juha again"] } },
+    });
+    assert.equal(res.statusCode, 201, res.body);
+
+    res = await app.inject({ method: "POST", url: "/api/v1/timers", headers: { authorization: "Bearer k-operate" }, payload: timerBody({ id: "plain" }) });
+    assert.equal(res.statusCode, 201);
+  } finally {
+    await app.close();
+  }
+});
+
+test("the owner header counts only with a valid key and only as an ID", () => {
+  const keys = inboundKeys({ PITIMER_KEY_OPERATE: "o" });
+  assert.equal(callerOf({ "x-pi-actor": "3f9c2a-id" }, keys).actor, "anonymous");
+  assert.equal(callerOf({ authorization: "Bearer o", "x-pi-actor": "juha@example.invalid" }, keys).actor, "key:operate");
+  assert.equal(callerOf({ authorization: "Bearer o", "x-pi-actor": "3f9c2a-id" }, keys).actor, "3f9c2a-id");
+});

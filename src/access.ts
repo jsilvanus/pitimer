@@ -63,7 +63,10 @@ export function callerOf(headers: Record<string, unknown>, keys: Map<string, Acc
   const bearer = auth.startsWith("Bearer ") ? auth.slice(7).trim() : undefined;
   const headerKey = typeof headers["x-api-key"] === "string" ? (headers["x-api-key"] as string) : undefined;
   const level = (bearer && keys.get(bearer)) || (headerKey && keys.get(headerKey)) || undefined;
+  // The owner header is honoured only from a caller with a valid level key, and only as an ID
+  // (letters, digits and . _ : -). A name or an email is ignored.
   const sub = typeof headers["x-pi-actor"] === "string" ? (headers["x-pi-actor"] as string).trim() : "";
-  const actor = sub ? sub.slice(0, 200) : level ? `key:${level}` : "anonymous";
+  const idLike = /^[A-Za-z0-9._:-]{1,120}$/.test(sub);
+  const actor = level && idLike ? sub : level ? `key:${level}` : "anonymous";
   return { level, actor };
 }

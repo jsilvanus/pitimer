@@ -224,14 +224,22 @@ export function settleApproval(
 }
 
 // Every step of a timer must be allowed at the timer's level, sound approval included.
-export function checkTimer(timer: TimerDefinition, policy: CommandPolicy, approval: SoundApproval | undefined): string[] {
+// soundOnly: report only the sound-confirmation refusals (used when enforcement is off).
+export function checkTimer(
+  timer: TimerDefinition,
+  policy: CommandPolicy,
+  approval: SoundApproval | undefined,
+  options: { soundOnly?: boolean } = {}
+): string[] {
   const level = timer.level ?? "operate";
   const soundApproved = soundApprovalValid(timer, approval, policy);
   const errors: string[] = [];
   for (const step of timerSteps(timer)) {
     for (const command of stepCommands(step)) {
       const d = policy.decide(command, { level, soundApproved });
-      if (!d.allowed) errors.push(`"${step.raw}": ${d.reason}`);
+      if (d.allowed) continue;
+      if (options.soundOnly && !d.sound) continue;
+      errors.push(`"${step.raw}": ${d.reason}`);
     }
   }
   return errors;

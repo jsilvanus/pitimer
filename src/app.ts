@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { atLeast, callerOf, enforceMode, inboundKeys, parseLevel, rank, type AccessLevel } from "./access.js";
 import { parseTimerScript, serializeTimerScript } from "./dsl.js";
 import { buildTimerHandoffMarkdown } from "./handoff.js";
-import { CommandPolicy, loadCommandList, settleApproval } from "./commands.js";
+import { CommandPolicy, checkTimer, loadCommandList, settleApproval } from "./commands.js";
 import { TimerScheduler } from "./scheduler.js";
 import { TimerStore } from "./store.js";
 import type { TimerDefinition } from "./types.js";
@@ -98,6 +98,17 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (mode === "on") return reply.code(status).send({ error: { code, message } });
     request.log.warn({ status, code, message }, "access check would refuse (log mode)");
     return undefined;
+  };
+
+  // Save-time checks. With enforcement off, only the sound confirmations are checked: a timer
+  // with a pisound step needs two confirmations to be saved. Saved timers and runs are not changed.
+  const saveGate = (request: FastifyRequest, reply: FastifyReply, timer: TimerDefinition, approval: TimerDefinition["soundApproval"], errors: string[]) => {
+    if (mode === "off") {
+      const soundErrors = checkTimer(timer, policy, approval, { soundOnly: true });
+      if (soundErrors.length === 0) return undefined;
+      return reply.code(400).send({ error: { code: "TIMER_NOT_ALLOWED", message: soundErrors.join("; ") } });
+    }
+    return gate(request, reply, errors.length === 0, 400, "TIMER_NOT_ALLOWED", errors.join("; "));
   };
 
   // A timer's level is set by its owner. A user at level L may save timers only at or below L.
@@ -237,7 +248,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     timer.level = level;
     const { approval, errors } = settleApproval(timer, body.soundApproval, undefined, policy);
     timer.soundApproval = approval;
-    const invalid = gate(request, reply, errors.length === 0, 400, "TIMER_NOT_ALLOWED", errors.join("; "));
+    const invalid = saveGate(request, reply, timer, approval, errors);
     if (invalid) return invalid;
 
     store.saveTimer(timer);
@@ -298,7 +309,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     timer.level = level;
     const { approval, errors } = settleApproval(timer, body.soundApproval, existing?.soundApproval, policy);
     timer.soundApproval = approval;
-    const invalid = gate(request, reply, errors.length === 0, 400, "TIMER_NOT_ALLOWED", errors.join("; "));
+    const invalid = saveGate(request, reply, timer, approval, errors);
     if (invalid) return invalid;
 
     store.saveTimer(timer);
