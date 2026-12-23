@@ -1,7 +1,9 @@
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { readFileSync } from "node:fs";
+import { atLeast, callerOf, enforceMode, inboundKeys, parseLevel, rank, type AccessLevel } from "./access.js";
 import { parseTimerScript, serializeTimerScript } from "./dsl.js";
 import { buildTimerHandoffMarkdown } from "./handoff.js";
+import { CommandPolicy, loadCommandList, settleApproval } from "./commands.js";
 import { TimerScheduler } from "./scheduler.js";
 import { TimerStore } from "./store.js";
 import type { TimerDefinition } from "./types.js";
@@ -10,6 +12,39 @@ export interface AppOptions {
   store?: TimerStore;
   scheduler?: TimerScheduler;
   apiKey?: string;
+  // Command policy (command list + enforcement mode). Default: loaded from the env.
+  policy?: CommandPolicy;
+  // Env used for keys and the command list. Default: process.env.
+  env?: NodeJS.ProcessEnv;
+}
+
+// The level each route needs. Every route is listed next to its path here. A write route that is
+// not listed needs admin (fail closed). A read route that is not listed needs view.
+export const ROUTE_LEVELS: Record<string, AccessLevel> = {
+  "GET /api/v1/handoff": "view",
+  "GET /api/v1/timers/status": "view",
+  "POST /api/v1/timers/mute": "operate",
+  "POST /api/v1/timers/unmute": "operate",
+  "POST /api/v1/timers/parse": "view",
+  "GET /api/v1/timers": "view",
+  "POST /api/v1/timers": "operate",
+  "GET /api/v1/timers/:id": "view",
+  "PUT /api/v1/timers/:id": "operate",
+  "DELETE /api/v1/timers/:id": "operate",
+  "POST /api/v1/timers/:id/mute": "operate",
+  "POST /api/v1/timers/:id/unmute": "operate",
+  "POST /api/v1/timers/:id/run": "operate",
+  "POST /api/v1/timers/runs/:runId/cancel": "operate",
+  "GET /api/v1/timers/runs": "view",
+  "GET /api/v1/timers/runs/:runId": "view",
+  "GET /api/v1/timers/events": "view",
+};
+
+export function routeLevel(method: string, pattern: string | undefined): AccessLevel {
+  const key = `${method === "HEAD" ? "GET" : method} ${pattern ?? ""}`;
+  const known = ROUTE_LEVELS[key];
+  if (known) return known;
+  return method === "GET" || method === "HEAD" || method === "OPTIONS" ? "view" : "admin";
 }
 
 export function buildApp(options: AppOptions = {}): FastifyInstance {
@@ -19,6 +54,10 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     },
   });
 
+  const env = options.env ?? process.env;
+  const policy = options.policy ?? new CommandPolicy({ mode: enforceMode(env), entries: loadCommandList(env), env });
+  const mode = policy.mode;
+
   const sseClients = new Set<(event: string) => void>();
 
   const store = options.store ?? new TimerStore({ dataDir: process.env["PITIMER_DATA_DIR"] || "./data" });
@@ -26,6 +65,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     options.scheduler ??
     new TimerScheduler({
       store,
+      policy,
       onEvent: (event) => {
         const payload = `event: ${event.type}\ndata: ${JSON.stringify(event.data)}\n\n`;
         for (const send of sseClients) {
@@ -36,6 +76,38 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       },
     });
 
+  const keys = () => inboundKeys(env, options.apiKey);
+
+  // Who is calling. Without a key the legacy full rights apply, so the caller counts as admin.
+  const callerFor = (request: FastifyRequest): { actor: string; level: AccessLevel } => {
+    const c = callerOf(request.headers as Record<string, unknown>, keys());
+    return { actor: c.actor, level: c.level ?? "admin" };
+  };
+
+  // In log mode a failed check is logged and the request is served. In on mode it is answered.
+  // Off mode does no level checks at all.
+  const gate = (
+    request: FastifyRequest,
+    reply: FastifyReply,
+    ok: boolean,
+    status: number,
+    code: string,
+    message: string
+  ): FastifyReply | undefined => {
+    if (ok || mode === "off") return undefined;
+    if (mode === "on") return reply.code(status).send({ error: { code, message } });
+    request.log.warn({ status, code, message }, "access check would refuse (log mode)");
+    return undefined;
+  };
+
+  // A timer's level is set by its owner. A user at level L may save timers only at or below L.
+  const timerWithin = (caller: AccessLevel, timer: TimerDefinition): boolean =>
+    rank(timer.level ?? "operate") <= rank(caller);
+
+  // Only setup or admin may change anyone's timer. Operate may change its own timers, at or below its level.
+  const canManage = (caller: AccessLevel, actor: string, timer: TimerDefinition): boolean =>
+    atLeast(caller, "setup") || (atLeast(caller, "operate") && timer.owner === actor && timerWithin(caller, timer));
+
   app.addHook("onReady", async () => {
     scheduler.start();
   });
@@ -44,19 +116,28 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     scheduler.stop();
   });
 
-  // Auth Hook for mutating endpoints
+  // Auth Hook for /api/v1/ routes
   app.addHook("onRequest", async (request, reply) => {
     if (!request.url.startsWith("/api/v1/")) return;
-    if (["GET", "HEAD", "OPTIONS"].includes(request.method)) return;
-    const key = options.apiKey || process.env["PITIMER_API_KEY"];
-    if (!key) return;
+    const c = callerOf(request.headers as Record<string, unknown>, keys());
+    const deny = (status: number, code: string, message: string) => {
+      if (mode === "on") return reply.code(status).send({ error: { code, message } });
+      request.log.warn({ status, code, message }, "access check would refuse (log mode)");
+      return undefined;
+    };
 
-    const auth = request.headers.authorization;
-    const bearer = auth?.startsWith("Bearer ") ? auth.slice(7).trim() : undefined;
-    const headerKey = request.headers["x-api-key"] as string | undefined;
+    if (mode === "off") {
+      // As before: reads are open; writes need a key when any key is configured.
+      if (["GET", "HEAD", "OPTIONS"].includes(request.method)) return;
+      if (keys().size === 0) return;
+      if (!c.level) return reply.code(401).send({ error: { code: "UNAUTHORIZED", message: "Valid API key required" } });
+      return;
+    }
 
-    if (bearer !== key && headerKey !== key) {
-      return reply.code(401).send({ error: { code: "UNAUTHORIZED", message: "Valid API key required" } });
+    if (!c.level) return deny(401, "UNAUTHORIZED", "Valid API key required");
+    const required = routeLevel(request.method, request.routeOptions.url);
+    if (rank(c.level) < rank(required)) {
+      return deny(403, "FORBIDDEN", `This route needs level ${required}; your key is ${c.level}`);
     }
   });
 
@@ -122,7 +203,8 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   });
 
   app.post("/api/v1/timers", async (request, reply) => {
-    const body = (request.body as { scriptText?: string } & Partial<TimerDefinition>) || {};
+    const body = (request.body as { scriptText?: string; level?: unknown; soundApproval?: unknown } & Partial<TimerDefinition>) || {};
+    const caller = callerFor(request);
     let timer: TimerDefinition;
     if (body.scriptText) {
       timer = parseTimerScript(body.scriptText);
@@ -146,6 +228,18 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       });
     }
 
+    const level = parseLevel(body.level) ?? caller.level;
+    const denied = gate(request, reply, atLeast(caller.level, "operate") && rank(level) <= rank(caller.level), 403, "FORBIDDEN",
+      `Creating a timer needs operate, and a timer can be at most your level (${caller.level})`);
+    if (denied) return denied;
+
+    timer.owner = caller.actor;
+    timer.level = level;
+    const { approval, errors } = settleApproval(timer, body.soundApproval, undefined, policy);
+    timer.soundApproval = approval;
+    const invalid = gate(request, reply, errors.length === 0, 400, "TIMER_NOT_ALLOWED", errors.join("; "));
+    if (invalid) return invalid;
+
     store.saveTimer(timer);
     return reply.code(201).send({
       ...timer,
@@ -165,13 +259,20 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   });
 
   app.put<{ Params: { id: string } }>("/api/v1/timers/:id", async (request, reply) => {
-    const body = (request.body as { scriptText?: string } & Partial<TimerDefinition>) || {};
+    const body = (request.body as { scriptText?: string; level?: unknown; soundApproval?: unknown } & Partial<TimerDefinition>) || {};
+    const caller = callerFor(request);
+    const existing = store.getTimer(request.params.id);
+    if (existing) {
+      const denied = gate(request, reply, canManage(caller.level, caller.actor, existing), 403, "FORBIDDEN",
+        "This timer belongs to someone else, or is above your level. Setup or admin is needed.");
+      if (denied) return denied;
+    }
+
     let timer: TimerDefinition;
     if (body.scriptText) {
       timer = parseTimerScript(body.scriptText, request.params.id);
       timer.id = request.params.id;
     } else {
-      const existing = store.getTimer(request.params.id);
       timer = {
         id: request.params.id,
         name: body.name ?? existing?.name ?? "Updated Timer",
@@ -188,6 +289,18 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       };
     }
 
+    // The editor becomes the owner, and the level is checked against the editor's level.
+    const level = parseLevel(body.level) ?? existing?.level ?? caller.level;
+    const denied = gate(request, reply, atLeast(caller.level, "operate") && rank(level) <= rank(caller.level), 403, "FORBIDDEN",
+      `A timer can be at most your level (${caller.level})`);
+    if (denied) return denied;
+    timer.owner = caller.actor;
+    timer.level = level;
+    const { approval, errors } = settleApproval(timer, body.soundApproval, existing?.soundApproval, policy);
+    timer.soundApproval = approval;
+    const invalid = gate(request, reply, errors.length === 0, 400, "TIMER_NOT_ALLOWED", errors.join("; "));
+    if (invalid) return invalid;
+
     store.saveTimer(timer);
     return {
       ...timer,
@@ -196,6 +309,13 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   });
 
   app.delete<{ Params: { id: string } }>("/api/v1/timers/:id", async (request, reply) => {
+    const caller = callerFor(request);
+    const existing = store.getTimer(request.params.id);
+    if (existing) {
+      const denied = gate(request, reply, canManage(caller.level, caller.actor, existing), 403, "FORBIDDEN",
+        "This timer belongs to someone else, or is above your level. Setup or admin is needed.");
+      if (denied) return denied;
+    }
     const ok = store.deleteTimer(request.params.id);
     if (!ok) {
       return reply.code(404).send({ error: { code: "NOT_FOUND", message: `Timer ${request.params.id} not found` } });
@@ -206,6 +326,12 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   // 4. Per-Timer Mute & Snooze
   app.post<{ Params: { id: string } }>("/api/v1/timers/:id/mute", async (request, reply) => {
     const { id } = request.params;
+    const caller = callerFor(request);
+    const existing = store.getTimer(id);
+    if (existing) {
+      const denied = gate(request, reply, timerWithin(caller.level, existing), 403, "FORBIDDEN", "This timer is above your level");
+      if (denied) return denied;
+    }
     const body = (request.body as {
       duration?: string;
       until?: string;
@@ -225,6 +351,12 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
 
   app.post<{ Params: { id: string } }>("/api/v1/timers/:id/unmute", async (request, reply) => {
     const { id } = request.params;
+    const caller = callerFor(request);
+    const existing = store.getTimer(id);
+    if (existing) {
+      const denied = gate(request, reply, timerWithin(caller.level, existing), 403, "FORBIDDEN", "This timer is above your level");
+      if (denied) return denied;
+    }
     const res = scheduler.unmuteTimer(id);
     if (!res) {
       return reply.code(404).send({ error: { code: "NOT_FOUND", message: `Timer ${id} not found` } });
@@ -243,6 +375,9 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!timer) {
       return reply.code(404).send({ error: { code: "NOT_FOUND", message: `Timer ${request.params.id} not found` } });
     }
+    const caller = callerFor(request);
+    const denied = gate(request, reply, timerWithin(caller.level, timer), 403, "FORBIDDEN", "This timer is above your level");
+    if (denied) return denied;
 
     const body = (request.body as { phase?: string }) || {};
     const phase = body.phase || "onStart";

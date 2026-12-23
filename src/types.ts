@@ -1,3 +1,5 @@
+import type { AccessLevel } from "./access.js";
+
 export type StepType = "command" | "wait" | "wait-until" | "wait-for" | "check";
 
 // "fail" (default): a failing step ends its phase.
@@ -79,6 +81,17 @@ export interface TimerDefinition {
   onEndError?: OnErrorMode;
   onFailure?: Step[];
   rawScript?: string;
+  // Who saved the timer (Tunnus sub, or the key's level when no person is named).
+  owner?: string;
+  // The level the timer runs at. Each step must be allowed at this level. Timers without one run at operate.
+  level?: AccessLevel;
+  soundApproval?: SoundApproval;
+}
+
+export interface SoundApproval {
+  fingerprint: string;
+  confirmedBy: string[];
+  at: string;
 }
 
 export type MuteMode = "active" | "muted" | "disabled";

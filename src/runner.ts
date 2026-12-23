@@ -1,15 +1,32 @@
-import { exec } from "node:child_process";
+import { exec, execFile } from "node:child_process";
+import type { AccessLevel } from "./access.js";
+import type { CommandPolicy } from "./commands.js";
 import type { CheckStep, CommandStep, RunLogEntry, Step, TimerRun, WaitForStep, WaitStep, WaitUntilStep } from "./types.js";
 
 export interface CommandExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  // Set when the access policy refused the command before it ran.
+  refused?: boolean;
 }
 
-export type CommandExecutor = (command: string, signal?: AbortSignal) => Promise<CommandExecResult>;
+// Direct run: the program and args from the command list, with the token env. No shell.
+export interface DirectExec {
+  argv: string[];
+  env: Record<string, string>;
+}
 
-export const defaultExecutor: CommandExecutor = (command: string, signal?: AbortSignal): Promise<CommandExecResult> => {
+export type CommandExecutor = (command: string, signal?: AbortSignal, direct?: DirectExec) => Promise<CommandExecResult>;
+
+// What a run may do: the timer's level, whether its sound steps are approved, and the policy.
+export interface RunContext {
+  level: AccessLevel;
+  soundApproved: boolean;
+  policy?: CommandPolicy;
+}
+
+export const defaultExecutor: CommandExecutor = (command: string, signal?: AbortSignal, direct?: DirectExec): Promise<CommandExecResult> => {
   return new Promise((resolve, reject) => {
     // Inject common ecosystem CLI PATH / ENV if not set
     const env = {
@@ -21,14 +38,18 @@ export const defaultExecutor: CommandExecutor = (command: string, signal?: Abort
       PIPROGRAM_URL: process.env["PIPROGRAM_URL"] || "http://127.0.0.1:3200",
     };
 
-    const cp = exec(command, { env, signal }, (error, stdout, stderr) => {
+    const done = (error: { code?: unknown } | null, stdout: unknown, stderr: unknown) => {
       const exitCode = error && typeof error.code === "number" ? error.code : error ? 1 : 0;
       resolve({
         exitCode,
         stdout: String(stdout || ""),
         stderr: String(stderr || ""),
       });
-    });
+    };
+
+    const cp = direct
+      ? execFile(direct.argv[0]!, direct.argv.slice(1), { env: { ...env, ...direct.env }, signal }, (error, stdout, stderr) => done(error, stdout, stderr))
+      : exec(command, { env, signal }, (error, stdout, stderr) => done(error, stdout, stderr));
 
     if (signal) {
       signal.addEventListener("abort", () => {
@@ -127,7 +148,21 @@ export class StepRunner {
     this.now = options.now ?? Date.now;
   }
 
-  async runStep(step: Step, signal?: AbortSignal): Promise<RunLogEntry> {
+  // Runs one command. Without a policy, or with enforcement off, this is the shell path as before.
+  // With log, a refused command still runs (and a warning is logged). With on, it is refused here.
+  private async runCommand(command: string, ctx: RunContext | undefined, signal?: AbortSignal): Promise<CommandExecResult> {
+    const policy = ctx?.policy;
+    if (!ctx || !policy || policy.mode === "off") return this.executor(command, signal);
+    const d = policy.decide(command, { level: ctx.level, soundApproved: ctx.soundApproved });
+    if (policy.mode === "log") {
+      if (!d.allowed) console.warn(`pitimer access log (not enforced): would refuse "${command}": ${d.reason}`);
+      return this.executor(command, signal);
+    }
+    if (!d.allowed) return { exitCode: 126, stdout: "", stderr: `refused: ${d.reason}`, refused: true };
+    return this.executor(command, signal, { argv: d.argv!, env: d.env ?? {} });
+  }
+
+  async runStep(step: Step, signal?: AbortSignal, ctx?: RunContext): Promise<RunLogEntry> {
     if (signal?.aborted) {
       throw new Error("Execution cancelled");
     }
@@ -167,7 +202,7 @@ export class StepRunner {
 
       case "command": {
         const cmd = (step as CommandStep).command;
-        const res = await this.executor(cmd, signal);
+        const res = await this.runCommand(cmd, ctx, signal);
         const ok = res.exitCode === 0;
         return {
           at,
@@ -183,7 +218,7 @@ export class StepRunner {
 
       case "check": {
         const check = step as CheckStep;
-        const res = await this.executor(check.command, signal);
+        const res = await this.runCommand(check.command, ctx, signal);
         const matched = matchesExpectation(res, check);
 
         if (matched) {
@@ -202,7 +237,7 @@ export class StepRunner {
         let elseOutput: string | undefined;
         let elseOk = true;
         if (check.elseCommand) {
-          const elseRes = await this.executor(check.elseCommand, signal);
+          const elseRes = await this.runCommand(check.elseCommand, ctx, signal);
           elseOutput = `Else executed: ${elseRes.stdout.trim() || elseRes.stderr.trim()}`;
           elseOk = elseRes.exitCode === 0;
         }
@@ -228,8 +263,19 @@ export class StepRunner {
         while (this.now() < deadline) {
           if (signal?.aborted) throw new Error("Execution cancelled");
 
-          const res = await this.executor(wf.command, signal);
+          const res = await this.runCommand(wf.command, ctx, signal);
           lastOutput = res.stdout.trim() || res.stderr.trim();
+          if (res.refused) {
+            return {
+              at,
+              stepIndex: 0,
+              type: "wait-for",
+              action: `wait-for ${wf.command}`,
+              ok: false,
+              error: res.stderr,
+              durationMs: this.now() - start,
+            };
+          }
 
           if (matchesExpectation(res, wf)) {
             return {
@@ -269,7 +315,8 @@ export class StepRunner {
     steps: Step[],
     runRecord: TimerRun,
     signal?: AbortSignal,
-    onStepLogged?: (entry: RunLogEntry) => void
+    onStepLogged?: (entry: RunLogEntry) => void,
+    ctx?: RunContext
   ): Promise<boolean> {
     for (let i = 0; i < steps.length; i++) {
       if (signal?.aborted) {
@@ -280,7 +327,7 @@ export class StepRunner {
       const step = steps[i]!;
       let logEntry: RunLogEntry;
       try {
-        logEntry = await this.runStep(step, signal);
+        logEntry = await this.runStep(step, signal, ctx);
         logEntry.stepIndex = i;
       } catch (err: unknown) {
         if (signal?.aborted) {
