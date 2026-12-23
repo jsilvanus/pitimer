@@ -1,4 +1,5 @@
-import { StepRunner } from "./runner.js";
+import { soundApprovalValid, CommandPolicy, DEFAULT_COMMANDS } from "./commands.js";
+import { StepRunner, type RunContext } from "./runner.js";
 import { TimerStore } from "./store.js";
 import type {
   MuteState,
@@ -12,6 +13,7 @@ import type {
 export interface SchedulerOptions {
   store: TimerStore;
   runner?: StepRunner;
+  policy?: CommandPolicy;
   tickIntervalMs?: number;
   now?: () => number;
   onEvent?: (event: { type: string; data: unknown }) => void;
@@ -32,6 +34,7 @@ export class TimerScheduler {
   private readonly now: () => number;
   private readonly tickIntervalMs: number;
   private readonly onEvent?: (event: { type: string; data: unknown }) => void;
+  private readonly policy: CommandPolicy;
   private timer: NodeJS.Timeout | null = null;
   private readonly activeAbortControllers = new Map<string, AbortController>();
   // Key format: `${timerId}:${phase}:${occurrenceDateString}`
@@ -43,6 +46,7 @@ export class TimerScheduler {
     this.runner = options.runner ?? new StepRunner({ now: this.now });
     this.tickIntervalMs = options.tickIntervalMs ?? 1000;
     this.onEvent = options.onEvent;
+    this.policy = options.policy ?? new CommandPolicy({ mode: "off", entries: DEFAULT_COMMANDS });
   }
 
   start(): void {
@@ -385,6 +389,12 @@ export class TimerScheduler {
       logs: [],
     };
 
+    const runCtx: RunContext = {
+      level: timer.level ?? "operate",
+      soundApproved: soundApprovalValid(timer, timer.soundApproval, this.policy),
+      policy: this.policy,
+    };
+
     const abortController = new AbortController();
     this.activeAbortControllers.set(runId, abortController);
     this.store.recordRun(runRecord);
@@ -397,7 +407,8 @@ export class TimerScheduler {
         abortController.signal,
         (entry) => {
           this.emitEvent("run-log", { runId, entry });
-        }
+        },
+        runCtx
       );
 
       // Only a phase set to "fail" (the default) hands a failure to @on-failure.
@@ -421,7 +432,8 @@ export class TimerScheduler {
           abortController.signal,
           (entry) => {
             this.emitEvent("run-log", { runId, entry });
-          }
+          },
+          runCtx
         );
       }
     } finally {
