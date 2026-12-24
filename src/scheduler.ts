@@ -2,6 +2,7 @@ import { soundApprovalValid, CommandPolicy, DEFAULT_COMMANDS } from "./commands.
 import { StepRunner, type RunContext } from "./runner.js";
 import { TimerStore } from "./store.js";
 import type {
+  TimerSchedule,
   MuteState,
   RunLogEntry,
   Step,
@@ -270,7 +271,7 @@ export class TimerScheduler {
   computeNextOccurrence(
     timer: TimerDefinition,
     fromTimeMs = this.now()
-  ): { startMs: number; endMs?: number; dateKey: string } | null {
+  ): { startMs: number; endMs?: number; dateKey: string; key: string } | null {
     const sched = timer.schedule;
     const fromDate = new Date(fromTimeMs);
 
@@ -278,7 +279,11 @@ export class TimerScheduler {
       const startMs = new Date(sched.startAt).getTime();
       const endMs = sched.endAt ? new Date(sched.endAt).getTime() : undefined;
       const dateKey = new Date(startMs).toISOString().split("T")[0]!;
-      return { startMs, endMs, dateKey };
+      return { startMs, endMs, dateKey, key: dateKey };
+    }
+
+    if (sched.everyMinutes && sched.everyMinutes > 0) {
+      return this.nextRepeatingOccurrence(sched, fromTimeMs);
     }
 
     // Recurring: "HH:MM[:SS]" on daysOfWeek or every day
@@ -318,10 +323,46 @@ export class TimerScheduler {
       const isPast = endMs ? endMs < fromTimeMs : startMs < fromTimeMs - 60000;
       if (!isPast) {
         const dateKey = candidate.toISOString().split("T")[0]!;
-        return { startMs, endMs, dateKey };
+        return { startMs, endMs, dateKey, key: dateKey };
       }
     }
 
+    return null;
+  }
+
+  /**
+   * Next occurrence of a repeating recurring timer: startAt, startAt + every, ... up to endAt
+   * (or the next startAt when there is no endAt). Searched over today and the next day.
+   * Returned `key` is per occurrence, so each one runs once.
+   */
+  private nextRepeatingOccurrence(
+    sched: TimerSchedule,
+    fromTimeMs: number
+  ): { startMs: number; endMs?: number; dateKey: string; key: string } | null {
+    const dayNames = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+    const [h, m, s] = sched.startAt.split(":").map(Number);
+    const stepMs = sched.everyMinutes! * 60_000;
+    for (let dayOffset = 0; dayOffset < 14; dayOffset++) {
+      const day = new Date(fromTimeMs);
+      day.setDate(day.getDate() + dayOffset);
+      day.setHours(h || 0, m || 0, s || 0, 0);
+      if (sched.daysOfWeek && sched.daysOfWeek.length > 0 && !sched.daysOfWeek.includes(dayNames[day.getDay()]!)) continue;
+      const windowStart = day.getTime();
+      let windowEnd = windowStart + 24 * 3_600_000;
+      if (sched.endAt && sched.endAt.includes(":")) {
+        const [eh, em, es] = sched.endAt.split(":").map(Number);
+        const end = new Date(day);
+        end.setHours(eh || 0, em || 0, es || 0, 0);
+        if (end.getTime() <= windowStart) end.setDate(end.getDate() + 1);
+        windowEnd = end.getTime();
+      }
+      for (let t = windowStart; t <= windowEnd; t += stepMs) {
+        if (t >= fromTimeMs - 30_000) {
+          const dateKey = new Date(t).toISOString().split("T")[0]!;
+          return { startMs: t, dateKey, key: String(t) };
+        }
+      }
+    }
     return null;
   }
 
@@ -341,7 +382,7 @@ export class TimerScheduler {
       // 1. Warnings
       for (const w of timer.warnings) {
         const warnMs = occ.startMs - w.offsetMinutes * 60 * 1000;
-        const key = `${timer.id}:warning:${w.offsetMinutes}:${occ.dateKey}`;
+        const key = `${timer.id}:warning:${w.offsetMinutes}:${occ.key}`;
 
         // Fire if within 30 seconds of target and not fired yet
         if (!this.firedTriggers.has(key) && Math.abs(nowMs - warnMs) <= 30000 && nowMs >= warnMs) {
@@ -351,7 +392,7 @@ export class TimerScheduler {
       }
 
       // 2. onStart
-      const startKey = `${timer.id}:onStart:${occ.dateKey}`;
+      const startKey = `${timer.id}:onStart:${occ.key}`;
       if (!this.firedTriggers.has(startKey) && Math.abs(nowMs - occ.startMs) <= 30000 && nowMs >= occ.startMs) {
         this.firedTriggers.add(startKey);
         void this.executePhase(timer, "onStart", timer.onStart);
@@ -359,7 +400,7 @@ export class TimerScheduler {
 
       // 3. onEnd
       if (occ.endMs) {
-        const endKey = `${timer.id}:onEnd:${occ.dateKey}`;
+        const endKey = `${timer.id}:onEnd:${occ.key}`;
         if (!this.firedTriggers.has(endKey) && Math.abs(nowMs - occ.endMs) <= 30000 && nowMs >= occ.endMs) {
           this.firedTriggers.add(endKey);
           void this.executePhase(timer, "onEnd", timer.onEnd);

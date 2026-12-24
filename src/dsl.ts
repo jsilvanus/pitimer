@@ -335,6 +335,15 @@ export function parseTimerScript(script: string, fallbackId?: string): TimerDefi
       }
       continue;
     }
+    if (line.startsWith("@every ")) {
+      // @every 30m | @every 2h : repeat inside the @start..@end window (recurring timers only)
+      const m = /^(\d+)\s*(m|h)$/i.exec(line.slice("@every ".length).trim());
+      if (!m) throw new Error(`@every needs a number and m or h, e.g. @every 30m: ${line}`);
+      const minutes = Number(m[1]) * (m[2]!.toLowerCase() === "h" ? 60 : 1);
+      if (minutes < 1) throw new Error(`@every must be at least 1 minute: ${line}`);
+      schedule = { ...schedule, everyMinutes: minutes };
+      continue;
+    }
     if (line.startsWith("@end ")) {
       const rest = line.slice("@end ".length).trim();
       const parts = rest.split(/\s+/);
@@ -415,6 +424,7 @@ export function serializeTimerScript(timer: TimerDefinition): string {
   } else {
     lines.push(`@start ${sched.startAt}`);
   }
+  if (sched.everyMinutes) lines.push(`@every ${sched.everyMinutes}m`);
   if (sched.endAt) {
     if (sched.daysOfWeek && sched.daysOfWeek.length > 0) {
       lines.push(`@end ${sched.daysOfWeek.join(",")} ${sched.endAt}`);
