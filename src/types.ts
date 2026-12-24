@@ -62,6 +62,8 @@ export interface TimerSchedule {
   startAt: string; // e.g. "10:00" or ISO "2026-11-29T10:00:00"
   endAt?: string;  // e.g. "11:30" or ISO
   daysOfWeek?: string[]; // ["SUN"], ["MON", "WED"], etc.
+  /** Repeat every N minutes between startAt and endAt (the window). Each occurrence runs @on-start once. */
+  everyMinutes?: number;
   timezone?: string;
 }
 
