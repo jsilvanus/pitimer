@@ -1,3 +1,4 @@
+import type { CommandStep } from "./types.js";
 import { soundApprovalValid, CommandPolicy, DEFAULT_COMMANDS } from "./commands.js";
 import { StepRunner, type RunContext } from "./runner.js";
 import { TimerStore } from "./store.js";
@@ -465,10 +466,18 @@ export class TimerScheduler {
         timer.onFailure.length > 0 &&
         !abortController.signal.aborted
       ) {
-        // Execute failure fallback steps
+        // Execute failure fallback steps. {{timer}}, {{phase}}, {{startedAt}} and {{error}} are
+        // filled from the failed step, so an email can say what failed and why.
         this.emitEvent("run-failure-handler", { runId, timerId: timer.id });
+        const failed = [...runRecord.logs].reverse().find((e) => !e.ok);
+        const failureSteps = fillFailureSteps(timer.onFailure, {
+          timer: timer.name,
+          phase,
+          startedAt: runRecord.startedAt,
+          error: failed?.error ?? failed?.output ?? "",
+        });
         await this.runner.runSequence(
-          timer.onFailure,
+          failureSteps,
           runRecord,
           abortController.signal,
           (entry) => {
@@ -510,4 +519,30 @@ export class TimerScheduler {
       console.error("Scheduler event error:", err);
     }
   }
+}
+
+export interface FailureContext {
+  timer: string;
+  phase: string;
+  startedAt: string;
+  error: string;
+}
+
+/**
+ * Fills {{timer}}, {{phase}}, {{startedAt}} and {{error}} in the command steps of @on-failure.
+ * The error is put on one line and its double quotes become single quotes, so it stays one
+ * argument of `pinotify "..."`. Long errors are cut at 600 characters.
+ */
+export function fillFailureSteps(steps: Step[], ctx: FailureContext): Step[] {
+  const oneLine = ctx.error.replace(/\s+/g, " ").replace(/"/g, "'").trim().slice(0, 600);
+  const values: Record<string, string> = {
+    timer: ctx.timer.replace(/"/g, "'"),
+    phase: ctx.phase,
+    startedAt: ctx.startedAt,
+    error: oneLine || "no error text",
+  };
+  const fill = (text: string) => text.replace(/\{\{(timer|phase|startedAt|error)\}\}/g, (_m, key: string) => values[key]!);
+  return steps.map((step) =>
+    step.type === "command" ? { ...step, command: fill((step as CommandStep).command), raw: fill(step.raw) } : step
+  );
 }
