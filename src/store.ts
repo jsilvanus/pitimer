@@ -8,11 +8,16 @@ export interface StoreOptions {
   now?: () => number;
 }
 
+export function lastResultKey(timerId: string, phase: string): string {
+  return `${timerId}\u0000${phase}`;
+}
+
 export class TimerStore {
   private readonly dataDir: string | null;
   private readonly now: () => number;
   private readonly timers = new Map<string, TimerDefinition>();
   private readonly runs: TimerRun[] = [];
+  /** Latest run result per timer and phase. Keyed by timerId + phase. */
   private readonly lastResults = new Map<string, TimerLastResult>();
   private muteState: MuteState = { mode: "active", mutedUntil: null };
 
@@ -45,7 +50,7 @@ export class TimerStore {
       const lastFile = join(this.dataDir, "last-results.json");
       if (existsSync(lastFile)) {
         const list = JSON.parse(readFileSync(lastFile, "utf8")) as TimerLastResult[];
-        for (const r of list) this.lastResults.set(r.timerId, r);
+        for (const r of list) this.lastResults.set(lastResultKey(r.timerId, r.phase), r);
       }
 
       const runsFile = join(this.dataDir, "runs.json");
@@ -170,9 +175,9 @@ export class TimerStore {
     this.persistRuns();
   }
 
-  /** Keeps the latest run's result per timer, so a state survives a restart. */
+  /** Keeps the latest run's result per timer and phase, so a state survives a restart. */
   recordLastResult(result: TimerLastResult): void {
-    this.lastResults.set(result.timerId, result);
+    this.lastResults.set(lastResultKey(result.timerId, result.phase), result);
     this.persistLastResults();
   }
 

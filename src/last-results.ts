@@ -17,6 +17,8 @@ export interface TimerLastResult {
 }
 
 export const REASON_MAX_LENGTH = 160;
+// Each phase (onStart, onEnd, warning:30 ...) has its own latest result: a later success of one phase
+// does not clear an earlier failure of another.
 
 export function sanitizeReason(text: string | undefined | null): string | undefined {
   if (!text) return undefined;
