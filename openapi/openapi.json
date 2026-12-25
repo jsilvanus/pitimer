@@ -224,6 +224,62 @@
         }
       }
     },
+    "/api/v1/timers/last-results": {
+      "get": {
+        "summary": "Latest run result per timer (ok or failed), for alerts",
+        "operationId": "getTimerLastResults",
+        "responses": {
+          "200": {
+            "description": "Results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "results": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "timerId": {
+                            "type": "string"
+                          },
+                          "timerName": {
+                            "type": "string"
+                          },
+                          "phase": {
+                            "type": "string"
+                          },
+                          "runId": {
+                            "type": "string"
+                          },
+                          "result": {
+                            "type": "string",
+                            "enum": [
+                              "ok",
+                              "failed"
+                            ]
+                          },
+                          "finishedAt": {
+                            "type": "string"
+                          },
+                          "reason": {
+                            "type": "string"
+                          },
+                          "oneTime": {
+                            "type": "boolean"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/timers/runs": {
       "get": {
         "operationId": "listTimerRuns",

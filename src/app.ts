@@ -36,6 +36,7 @@ export const ROUTE_LEVELS: Record<string, AccessLevel> = {
   "POST /api/v1/timers/:id/run": "operate",
   "POST /api/v1/timers/runs/:runId/cancel": "operate",
   "GET /api/v1/timers/runs": "view",
+  "GET /api/v1/timers/last-results": "view",
   "GET /api/v1/timers/runs/:runId": "view",
   "GET /api/v1/timers/events": "view",
 };
@@ -411,6 +412,11 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       return reply.code(404).send({ error: { code: "NOT_FOUND", message: "Run not active or not found" } });
     }
     return { ok: true, runId: request.params.runId, status: "cancelled" };
+  });
+
+  // The latest run's result per timer (ok or failed), read by pigateway and pinotify for alerts.
+  app.get("/api/v1/timers/last-results", async () => {
+    return { results: store.listLastResults() };
   });
 
   app.get("/api/v1/timers/runs", async (request) => {

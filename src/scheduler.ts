@@ -1,4 +1,5 @@
 import type { CommandStep } from "./types.js";
+import { buildLastResult } from "./last-results.js";
 import { soundApprovalValid, CommandPolicy, DEFAULT_COMMANDS } from "./commands.js";
 import { StepRunner, type RunContext } from "./runner.js";
 import { TimerStore } from "./store.js";
@@ -442,6 +443,8 @@ export class TimerScheduler {
     this.store.recordRun(runRecord);
     this.emitEvent("run-start", runRecord);
 
+    let outcome: boolean | undefined;
+    let abortedRun = false;
     try {
       const ok = await this.runner.runSequence(
         steps,
@@ -455,6 +458,8 @@ export class TimerScheduler {
 
       // Only a phase set to "fail" (the default) hands a failure to @on-failure.
       // Warning stages have no phase-level setting, so they always count as "fail".
+      outcome = ok;
+      abortedRun = abortController.signal.aborted;
       const phaseOnError =
         phase === "onStart" ? timer.onStartError : phase === "onEnd" ? timer.onEndError : undefined;
       const failureRoutesToOnFailure = phaseOnError !== "continue";
@@ -491,6 +496,11 @@ export class TimerScheduler {
       this.activeAbortControllers.delete(runId);
       this.store.recordRun(runRecord);
       this.emitEvent("run-complete", runRecord);
+    }
+
+    // A cancelled run says nothing about the timer's health, so it is not recorded as a result.
+    if (outcome !== undefined && !abortedRun) {
+      this.store.recordLastResult(buildLastResult(timer, runRecord, outcome, runRecord.finishedAt!));
     }
 
     return runRecord;
