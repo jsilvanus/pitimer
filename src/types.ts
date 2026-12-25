@@ -130,6 +130,17 @@ export interface TimerRun {
   logs: RunLogEntry[];
 }
 
+export interface TimerLastResultSummary {
+  timerId: string;
+  timerName: string;
+  phase: string;
+  runId: string;
+  result: "ok" | "failed";
+  finishedAt: string;
+  reason?: string;
+  oneTime: boolean;
+}
+
 export interface TimerStatusSummary {
   service: "pitimer";
   mode: string;

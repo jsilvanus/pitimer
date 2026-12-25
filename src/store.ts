@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { TimerLastResult } from "./last-results.js";
 import type { MuteMode, MuteState, TimerDefinition, TimerRun } from "./types.js";
 
 export interface StoreOptions {
@@ -12,6 +13,7 @@ export class TimerStore {
   private readonly now: () => number;
   private readonly timers = new Map<string, TimerDefinition>();
   private readonly runs: TimerRun[] = [];
+  private readonly lastResults = new Map<string, TimerLastResult>();
   private muteState: MuteState = { mode: "active", mutedUntil: null };
 
   constructor(options: StoreOptions = {}) {
@@ -38,6 +40,12 @@ export class TimerStore {
       if (existsSync(muteFile)) {
         const raw = readFileSync(muteFile, "utf8");
         this.muteState = JSON.parse(raw);
+      }
+
+      const lastFile = join(this.dataDir, "last-results.json");
+      if (existsSync(lastFile)) {
+        const list = JSON.parse(readFileSync(lastFile, "utf8")) as TimerLastResult[];
+        for (const r of list) this.lastResults.set(r.timerId, r);
       }
 
       const runsFile = join(this.dataDir, "runs.json");
@@ -160,6 +168,26 @@ export class TimerStore {
       if (this.runs.length > 200) this.runs.shift();
     }
     this.persistRuns();
+  }
+
+  /** Keeps the latest run's result per timer, so a state survives a restart. */
+  recordLastResult(result: TimerLastResult): void {
+    this.lastResults.set(result.timerId, result);
+    this.persistLastResults();
+  }
+
+  listLastResults(): TimerLastResult[] {
+    return Array.from(this.lastResults.values());
+  }
+
+  private persistLastResults(): void {
+    if (!this.dataDir) return;
+    try {
+      const file = join(this.dataDir, "last-results.json");
+      writeFileSync(file, JSON.stringify(this.listLastResults(), null, 2), "utf8");
+    } catch (err) {
+      console.error("TimerStore persist last results error:", err);
+    }
   }
 
   listRuns(limit = 50): TimerRun[] {
