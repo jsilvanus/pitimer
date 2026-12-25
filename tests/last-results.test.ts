@@ -61,3 +61,17 @@ test("the store keeps the latest result per timer and reads it back after a rest
   assert.equal(list[0].runId, "r2");
   assert.equal(list[0].result, "ok");
 });
+
+test("each phase of a timer keeps its own latest result", async () => {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pitimer-phase-"));
+  const s = new TimerStore({ dataDir: dir });
+  s.recordLastResult({ timerId: "caps", timerName: "C", phase: "onStart", runId: "r1", result: "failed", finishedAt: "1", oneTime: false });
+  s.recordLastResult({ timerId: "caps", timerName: "C", phase: "warning:30", runId: "r2", result: "ok", finishedAt: "2", oneTime: false });
+  const list = new TimerStore({ dataDir: dir }).listLastResults();
+  assert.equal(list.length, 2);
+  assert.equal(list.find((r) => r.phase === "onStart")?.result, "failed");
+  assert.equal(list.find((r) => r.phase === "warning:30")?.result, "ok");
+});
